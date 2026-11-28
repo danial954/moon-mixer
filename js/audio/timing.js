@@ -125,6 +125,7 @@ export function fadeShape(x, curve) {
 /** Fade gain at time `rel` seconds into a span of length `dur`. */
 export function fadeGainAt(t, rel, dur) {
   let g = 1;
+  if (!t.fadeOn) return g;
   const fi = Math.min(t.fadeIn || 0, dur), fo = Math.min(t.fadeOut || 0, dur);
   if (fi > 0 && rel < fi) g *= fadeShape(rel / fi, t.fadeCurve);
   if (fo > 0 && rel > dur - fo) g *= fadeShape((dur - rel) / fo, t.fadeCurve);

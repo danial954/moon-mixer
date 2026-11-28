@@ -27,7 +27,7 @@ export function mountHome(app, root) {
       h('button', { class: 'menu-item danger', onClick: async () => { close(); if (await app.deleteProject(store.project.id)) refreshRecent(); } }, icon('trash'), 'حذف این پروژه')));
   };
 
-  root.append(
+  root.append(...[
     h('div', { class: 'topbar' }, h('div', { style: { width: '42px' } }), h('div', { class: 'title' }), iconBtn('more', menu, { title: 'منو' })),
     h('div', { class: 'hero' },
       h('img', { class: 'hero-icon', src: 'icons/icon.svg', alt: '', width: 84, height: 84 }),
@@ -43,7 +43,7 @@ export function mountHome(app, root) {
     tracksBox,
     h('div', { class: 'row center', style: { marginTop: '14px' } },
       h('button', { class: 'btn pill', onClick: () => addFiles() }, icon('plus'), 'افزودن فایل')),
-  );
+  ].filter(Boolean)); // native append() would print null as text;
 
   // quick settings
   const v = control({ label: 'صدای گوینده', iconName: 'mic', color: '#5B8CFF', min: 0, max: 2, step: 0.01, value: 1,
@@ -55,7 +55,7 @@ export function mountHome(app, root) {
   const duck = toggleRow({ label: 'داکینگ خودکار', sub: 'کم شدن موسیقی هنگام صحبت', iconName: 'duck', color: '#A77AFF', checked: false,
     onChange: (on) => store.update((p) => { p.ducking.enabled = on; }) });
   const fade = toggleRow({ label: 'فید ورود / خروج موسیقی', sub: '۱ ثانیه ورود، ۲ ثانیه خروج', iconName: 'fade', color: '#EC76D9', checked: false,
-    onChange: (on) => store.update((p) => { for (const t of p.tracks.filter((x) => x.type === 'music')) { t.fadeIn = on ? 1 : 0; t.fadeOut = on ? 2 : 0; } }) });
+    onChange: (on) => store.update((p) => { for (const t of p.tracks.filter((x) => x.type === 'music')) { t.fadeOn = on; if (on && !(t.fadeIn > 0) && !(t.fadeOut > 0)) { t.fadeIn = 1; t.fadeOut = 2; } } }) });
   root.append(
     h('div', { class: 'section-title' }, icon('sparkle'), 'تنظیمات سریع'),
     h('div', { class: 'card' }, v, m, duck, fade),
@@ -94,7 +94,7 @@ export function mountHome(app, root) {
     const card = h('div', { class: 'card track-card', style: { '--c': T.c } },
       h('div', { class: 'track-icon', onClick: () => { store.select(t.id); app.show('editor'); } }, icon(T.icon)),
       h('div', { class: 'info', onClick: () => { store.select(t.id); app.show('editor'); } },
-        h('div', { class: 'name' }, t.file?.name || t.name),
+        h('div', { class: 'name fname', dir: 'auto' }, t.file?.name || t.name),
         src
           ? h('div', { class: 'meta num' }, `${fmtTime(t.segments.reduce((a, g) => a + Math.max(0, g.trimEnd - g.trimStart), 0))}${t.segments.length > 1 ? ' • ' + t.segments.length + ' seg' : ''} • ${t.file?.format || ''} • ${fmtBytes(t.file?.size)}`)
           : h('div', { class: 'badge-missing' }, '⚠ فایل منبع پیدا نشد — برای بازیابی دوباره وارد کنید'),
@@ -121,7 +121,7 @@ export function mountHome(app, root) {
     const vt = p.tracks.find((t) => t.type === 'voice'), mt = p.tracks.find((t) => t.type === 'music');
     if (vt) v.slider.set(vt.gain); if (mt) m.slider.set(mt.gain);
     duck.toggle.set(p.ducking.enabled);
-    fade.toggle.set(!!mt && (mt.fadeIn > 0 || mt.fadeOut > 0));
+    fade.toggle.set(!!mt && !!mt.fadeOn);
   }
 
   async function refreshRecent() {

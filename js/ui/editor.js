@@ -249,10 +249,13 @@ export function mountEditor(app, root) {
       { value: 'linear', label: 'خطی' }, { value: 'equalPower', label: 'Equal Power' }, { value: 'smooth', label: 'نرم (S)' },
     ], t.fadeCurve, (v) => store.update((p) => { selIn(p).fadeCurve = v; }));
     refreshers.push(() => curve.set(sel().fadeCurve));
-    box.append(fxCard('fade', 'فید ورود / خروج', 'روی تایم‌لاین با منحنی سفید نمایش داده می‌شود', undefined, null, h('div', {},
+    const fadeCard = fxCard('fade', 'فید ورود / خروج', 'پیش‌فرض ۱ ثانیه ورود و ۲ ثانیه خروج • روی تایم‌لاین با منحنی سفید', !!t.fadeOn,
+      (on) => store.update((p) => { const x = selIn(p); x.fadeOn = on; if (on && !(x.fadeIn > 0) && !(x.fadeOut > 0)) { x.fadeIn = 1; x.fadeOut = 2; } }), h('div', {},
       bindSlider({ label: 'فید ورود', color: '#49E7F5', min: 0, max: fadeMax, step: 0.05, format: secs }, () => sel().fadeIn, (p, x) => { selIn(p).fadeIn = x; }, 'structure'),
       bindSlider({ label: 'فید خروج', color: '#EC76D9', min: 0, max: fadeMax, step: 0.05, format: secs }, () => sel().fadeOut, (p, x) => { selIn(p).fadeOut = x; }, 'structure'),
-      h('div', { class: 'field-label' }, 'منحنی'), curve), '#49E7F5'));
+      h('div', { class: 'field-label' }, 'منحنی'), curve), '#49E7F5');
+    refreshers.push(() => fadeCard.setOn(!!sel().fadeOn));
+    box.append(fadeCard);
 
     const eqOn = (on) => store.update((p) => { selIn(p).eq.enabled = on; }, 'param');
     const eq = fxCard('eq', 'اکولایزر ۳ باند', 'Low 120Hz • Mid 1kHz • High 6kHz', t.eq.enabled, eqOn, h('div', {},

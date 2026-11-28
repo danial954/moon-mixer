@@ -45,7 +45,7 @@ export function mountAbout(app, root) {
     const est = await db.storageEstimate();
     body.append(h('div', { class: 'hero' },
       h('h1', { class: 'ltr' }, 'Moon Audio Mixer'),
-      h('p', { class: 'num' }, 'v1.2.0 • ' + (isApp ? `Android ${info ? 'API ' + info.sdk + ' • ' + info.device : ''}` : 'Web / PWA'))));
+      h('p', { class: 'num' }, 'v1.2.1 • ' + (isApp ? `Android ${info ? 'API ' + info.sdk + ' • ' + info.device : ''}` : 'Web / PWA'))));
 
     body.append(h('div', { class: 'section-title' }, icon('check'), 'وضعیت قابلیت‌ها'),
       h('div', { class: 'card' }, h('ul', { class: 'status-list' }, ...STATUS.map(([s, t]) => h('li', {}, h('span', { class: 'tag ' + s }, TAG[s]), h('span', {}, t))))));

@@ -216,7 +216,7 @@ export class Timeline {
 
     // fades (track level)
     const dur = span.end - span.start;
-    const fi = Math.min(t.fadeIn, dur), fo = Math.min(t.fadeOut, dur);
+    const fi = t.fadeOn ? Math.min(t.fadeIn, dur) : 0, fo = t.fadeOn ? Math.min(t.fadeOut, dur) : 0;
     const drawFade = (a, b, rising) => {
       const xa = this.xAt(a), xb = this.xAt(b);
       if (xb < 0 || xa > w || xb - xa < 1) return;

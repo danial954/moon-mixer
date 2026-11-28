@@ -30,8 +30,9 @@ export function createTrack(type, extra = {}) {
     muted: false,
     solo: false,
     duck: type === 'music',  // music tracks follow the global ducking
-    fadeIn: 0,
-    fadeOut: 0,
+    fadeOn: false,           // fade switch; durations are kept while off
+    fadeIn: 1,
+    fadeOut: 2,
     fadeCurve: 'equalPower', // 'linear' | 'equalPower' | 'smooth'
     loop: { mode: 'off', count: 2 }, // 'off' | 'voice' | 'count' (single segment only)
     eq: { enabled: false, low: 0, mid: 0, high: 0 },
@@ -74,6 +75,10 @@ export function migrateProject(p) {
     const m = { ...d, ...t };
     for (const k of ['loop', 'eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'width', 'delay', 'reverb', 'normalize']) m[k] = { ...d[k], ...(t[k] || {}) };
     m.process = { ...d.process, ...(t.process || {}), denoise: { ...d.process.denoise, ...(t.process?.denoise || {}) } };
+    if (t.fadeOn === undefined) { // older projects: fades were "on" when a duration was set
+      m.fadeOn = (t.fadeIn || 0) > 0 || (t.fadeOut || 0) > 0;
+      if (!m.fadeOn) { m.fadeIn = 1; m.fadeOut = 2; }
+    }
     if (!Array.isArray(t.segments)) {
       m.segments = t.sourceId && t.trimEnd > t.trimStart ? [newSeg(t.start || 0, t.trimStart || 0, t.trimEnd)] : [];
       delete m.start; delete m.trimStart; delete m.trimEnd; delete m.playbackRate;
