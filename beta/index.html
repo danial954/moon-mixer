@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#080B15">
+  <meta name="color-scheme" content="dark">
+  <title>Moon Audio Mixer Beta</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <!-- iOS home-screen app -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Moon Mixer β">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+  <div id="app">
+    <main id="screens">
+      <section class="screen" id="screen-home" data-title="خانه"></section>
+      <section class="screen" id="screen-editor" data-title="ویرایشگر"></section>
+      <section class="screen" id="screen-export" data-title="خروجی"></section>
+      <section class="screen" id="screen-result" data-title="نتیجه"></section>
+      <section class="screen" id="screen-about" data-title="درباره"></section>
+    </main>
+    <nav id="tabbar" aria-label="ناوبری اصلی"></nav>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+  <div id="sheet-root"></div>
+  <input type="file" id="file-input" hidden
+         accept="audio/*,.mp3,.m4a,.aac,.mp4,.wav,.ogg,.oga,.opus,.flac,.webm,.3gp">
+  <noscript>این برنامه به JavaScript نیاز دارد.</noscript>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
