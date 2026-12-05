@@ -111,12 +111,19 @@ export function tailOf(t) {
   return tail;
 }
 
-/** Mix length: latest end (+ effect tail) of all audible tracks. */
+/** Where a track's sound really ends: span end or a segment's reverb/delay tail, plus the track tail. */
+export function trackEnd(t, project, sources) {
+  let end = trackSpan(t, project, sources).end;
+  for (const s of liveSegs(t)) if (s.fx) end = Math.max(end, segEnd(s) + tailOf(s.fx));
+  return end + tailOf(t);
+}
+
+/** Mix length: latest end (+ effect tails) of all audible tracks. */
 export function projectDuration(project, sources, audibleOnly = true) {
   let d = 0;
   for (const t of project.tracks) {
     if (audibleOnly ? !isAudible(t, project, sources) : !hasAudio(t, sources)) continue;
-    d = Math.max(d, trackSpan(t, project, sources).end + tailOf(t));
+    d = Math.max(d, trackEnd(t, project, sources));
   }
   return d;
 }
@@ -134,6 +141,19 @@ export function normGain(t, sources) {
   }
   if (peak < 1e-5) return 1;
   return Math.min(16, Math.max(0.01, Math.pow(10, t.normalize.target / 20) / peak));
+}
+
+/** Normalization gain of one segment's own effects (peak of that segment only). */
+export function segNormGain(s, t, sources) {
+  if (!s.fx?.normalize?.enabled) return 1;
+  const src = srcOf(t, sources);
+  if (!src) return 1;
+  const ts = src.timeScale || 1;
+  let peak = 0;
+  const a = Math.floor(s.trimStart * ts * src.peakRate), b = Math.ceil(s.trimEnd * ts * src.peakRate);
+  for (let i = Math.max(0, a); i < Math.min(src.peaks.length, b); i++) if (src.peaks[i] > peak) peak = src.peaks[i];
+  if (peak < 1e-5) return 1;
+  return Math.min(16, Math.max(0.01, Math.pow(10, s.fx.normalize.target / 20) / peak));
 }
 
 // ---------------------------------------------------------------- fades ----

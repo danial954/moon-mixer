@@ -445,3 +445,5 @@ body[data-screen=editor] .dock { display: flex; }
 .dock-status .btn { align-self: flex-start; min-height: 30px; margin-top: 2px; }
 @media (max-width: 380px) { .dock .transport .t-btn { width: 36px; height: 36px; } .dock .clock { min-width: 64px; } }
 body[data-screen=editor] #toasts { bottom: calc(var(--tab-h) + 104px + var(--safe-b)); }
+.fx-scope { margin-top: 10px; }
+.tl-overview { display: block; width: 100%; margin-top: 6px; touch-action: none; cursor: grab; }

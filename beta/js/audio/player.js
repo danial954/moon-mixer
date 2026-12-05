@@ -3,8 +3,8 @@
 // fades, ducking) re-schedule from the current position; parameter edits
 // (volume, mute, solo, EQ, compressor, master) are applied live.
 import { Emitter, clamp } from '../core/util.js';
-import { hasAudio, projectDuration, duckCurve, trackSpan, tailOf } from './timing.js';
-import { buildMaster, updateMaster, buildTrackChain, applyTrackParams, scheduleTrack, disposeChain, prepareContext } from './graph.js';
+import { hasAudio, projectDuration, duckCurve, trackSpan, trackEnd } from './timing.js';
+import { buildMaster, updateMaster, buildTrackChain, applyTrackParams, scheduleTrack, disposeChain, prepareContext, needsRebuild } from './graph.js';
 
 const LEAD = 0.06; // scheduling headroom (s)
 
@@ -166,7 +166,7 @@ export class Player extends Emitter {
 
   _onlyEnd() {
     const t = this.store.track(this.only);
-    return t ? trackSpan(t, this.project, this.store.sources).end + tailOf(t) : 0;
+    return t ? trackEnd(t, this.project, this.store.sources) : 0;
   }
 
   playTrack(id) { const t = this.store.track(id); this.only = id; this.play(t ? trackSpan(t, this.project, this.store.sources).start : 0); }
@@ -209,10 +209,14 @@ export class Player extends Emitter {
     if (kind === 'param' && this.master) {
       const p = this.project;
       updateMaster(this.master, p, this.ctx);
+      let rebuild = false;
       for (const ch of this.chains) {
         const t = this.store.track(ch.id);
-        if (t) applyTrackParams(ch, t, p, this.store.sources, this.ctx);
+        if (!t) continue;
+        applyTrackParams(ch, t, p, this.store.sources, this.ctx);
+        if (needsRebuild(ch, t)) rebuild = true; // a segment just got its first effect
       }
+      if (rebuild) { this._scheduleRestart(60); return; }
       // mute/solo affect ducking + duration: re-sync shortly
       if (p.ducking.enabled) this._scheduleRestart(150);
       return;

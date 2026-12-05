@@ -1,7 +1,7 @@
 // Service worker (browser/PWA mode only; the APK serves files from assets).
 // beta: own cache prefix; never touch the stable app's caches on the same origin
 const PREFIX = 'moon-beta-';
-const CACHE = PREFIX + 'v1';
+const CACHE = PREFIX + 'v2';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
   './fonts/Vazirmatn-Regular.woff2', './fonts/Vazirmatn-Medium.woff2', './fonts/Vazirmatn-Bold.woff2',

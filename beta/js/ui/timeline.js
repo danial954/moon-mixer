@@ -12,6 +12,8 @@ import { MIN_SEG } from '../core/project.js';
 const RULER = 26, TOP = RULER + 6;
 // lanes get compact when there are many tracks; the timeline never grows
 // past ~45% of the screen and scrolls its lanes vertically inside instead
+const OV_H = 30;
+const LANE_BADGE_Y = 6; // overview / horizontal scroll strip under the lanes
 const laneSize = (n) => (n <= 3 ? { lh: 76, gp: 8 } : { lh: 58, gp: 6 });
 const HANDLE_HIT = 22, SNAP_PX = 12, DRAG_PX = 7;
 const COLORS = {
@@ -32,9 +34,12 @@ export class Timeline {
     this._dirty = true;
     this.canvas = h('canvas');
     this.tip = h('div', { class: 'tl-tip hidden' });
-    this.el = h('div', { class: 'timeline-wrap' }, this.canvas, this.tip);
+    this.ov = h('canvas', { class: 'tl-overview', 'aria-label': 'نوار اسکرول تایم‌لاین' });
+    this.el = h('div', { class: 'timeline-wrap' }, this.canvas, this.tip, this.ov);
     this.ctx = this.canvas.getContext('2d');
+    this.octx = this.ov.getContext('2d');
     this._bind();
+    this._bindOverview();
     new ResizeObserver(() => requestAnimationFrame(() => this.resize())).observe(this.el);
     this._audioKey = '';
     store.on('change', () => {
@@ -56,7 +61,8 @@ export class Timeline {
   get lh() { return laneSize(this.store.tracks.length).lh; }
   get gp() { return laneSize(this.store.tracks.length).gp; }
   get contentHeight() { return TOP + this.store.tracks.length * (this.lh + this.gp); }
-  get maxHeight() { return Math.max(TOP + 2 * (this.lh + this.gp), Math.round((window.innerHeight || 700) * 0.45)); }
+  // lanes + the overview strip together stay within ~45% of the screen
+  get maxHeight() { return Math.max(TOP + 2 * (this.lh + this.gp), Math.round((window.innerHeight || 700) * 0.45) - (OV_H + 6)); }
   get height() { return Math.min(this.contentHeight, this.maxHeight); }
   get maxScrollY() { return Math.max(0, this.contentHeight - this.height); }
   setScrollY(v) { this.scrollY = clamp(v, 0, this.maxScrollY); this.request(); }
@@ -84,6 +90,9 @@ export class Timeline {
     const w = this.width, hgt = this.height, dpr = window.devicePixelRatio || 1;
     this.canvas.width = Math.round(w * dpr); this.canvas.height = Math.round(hgt * dpr);
     this.canvas.style.height = hgt + 'px';
+    this.ov.width = Math.round(w * dpr); this.ov.height = Math.round(OV_H * dpr);
+    this.ov.style.height = OV_H + 'px';
+    this.octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (!this._fitted && this.store.tracks.some((t) => hasAudio(t, this.store.sources))) { this.fit(); this._fitted = true; }
     this._clampView();
@@ -184,6 +193,7 @@ export class Timeline {
       c.setLineDash([3, 4]); c.strokeStyle = 'rgba(236,118,217,0.5)';
       c.beginPath(); c.moveTo(ex, RULER); c.lineTo(ex, H); c.stroke(); c.setLineDash([]);
     }
+    this._drawOverview();
   }
 
   _drawLane(t, i) {
@@ -230,6 +240,12 @@ export class Timeline {
       const len = segLen(g);
       const map = (tt) => g.trimStart + ((((tt - g.start) % len) + len) % len);
       this._wave(src, g.start, Math.min(end, g.start + len), map, mid, half, grad);
+      if (g.fx && x2 - x1 > 34) { // this segment has its own effects
+        const bx = Math.min(x2 - 30, w - 34);
+        c.fillStyle = 'rgba(255,200,97,0.92)'; rr(c, bx, y + LANE_BADGE_Y, 24, 15, 5); c.fill();
+        c.fillStyle = '#1a1020'; c.font = 'bold 9.5px ui-monospace, Menlo, monospace'; c.textBaseline = 'middle';
+        c.fillText('FX', bx + 5, y + LANE_BADGE_Y + 8);
+      }
       if (span.loop) {
         c.globalAlpha *= 0.55;
         this._wave(src, g.start + len, end, map, mid, half, grad);
@@ -330,6 +346,52 @@ export class Timeline {
   _label(t, step) {
     if (step >= 1) { const m = Math.floor(t / 60), s = Math.round(t - m * 60); return `${m}:${String(s).padStart(2, '0')}`; }
     return t.toFixed(step >= 0.1 ? 1 : 2);
+  }
+
+  // ---------------------------------------------------------------- overview strip
+  /** Whole project in miniature + the visible window. Drag it to scroll. */
+  _drawOverview() {
+    const c = this.octx, w = this.width, H = OV_H;
+    if (!c) return;
+    c.clearRect(0, 0, w, H);
+    c.fillStyle = 'rgba(255,255,255,0.035)'; rr(c, 0, 2, w, H - 4, 8); c.fill();
+    const total = this.maxTime(), S = this.store.sources, n = this.store.tracks.length || 1;
+    const k = (w - 8) / total, rowH = Math.max(2, (H - 10) / n);
+    this.store.tracks.forEach((t, i) => {
+      if (!hasAudio(t, S)) return;
+      const col = COLORS[t.type] || COLORS.voice;
+      c.fillStyle = hexA(col.base, t.muted ? 0.3 : 0.75);
+      const span = trackSpan(t, this.store.project, S);
+      const parts = span.loop ? [[span.start, span.end]] : liveSegs(t).map((g) => [g.start, segEnd(g)]);
+      for (const [a, b] of parts) c.fillRect(4 + a * k, 5 + i * rowH, Math.max(1.5, (b - a) * k), Math.max(1.5, rowH - 1.5));
+    });
+    // playhead
+    c.fillStyle = '#F4F6FF'; c.fillRect(4 + this.player.position * k, 3, 1.5, H - 6);
+    // visible window
+    const vx = 4 + Math.max(0, this.x0) * k, vw = Math.max(14, (this.width / this.pps) * k);
+    c.fillStyle = 'rgba(73,231,245,0.14)'; rr(c, vx, 2, Math.min(vw, w - vx), H - 4, 7); c.fill();
+    c.strokeStyle = 'rgba(73,231,245,0.85)'; c.lineWidth = 1.5; c.stroke(); c.lineWidth = 1;
+  }
+  _bindOverview() {
+    const el = this.ov;
+    let drag = null;
+    const toTime = (x) => ((x - 4) / Math.max(1, this.width - 8)) * this.maxTime();
+    el.addEventListener('pointerdown', (e) => {
+      el.setPointerCapture(e.pointerId);
+      const x = e.clientX - el.getBoundingClientRect().left;
+      const vis = this.width / this.pps, t = toTime(x);
+      // grab the window where it is, or jump so the tap point is centred
+      if (t < this.x0 || t > this.x0 + vis) { this.x0 = t - vis / 2; this._clampView(); this.request(); }
+      drag = { x, x00: this.x0 };
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const x = e.clientX - el.getBoundingClientRect().left;
+      this.x0 = drag.x00 + (toTime(x) - toTime(drag.x));
+      this._clampView(); this.request();
+    });
+    const end = () => { drag = null; };
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
   }
 
   // ---------------------------------------------------------------- snapping

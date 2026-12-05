@@ -2,12 +2,13 @@
 // (AudioContext) and the exporter (OfflineAudioContext), so what you hear is
 // what you export.
 //
+//  segment with own effects: source -> declick -> [segment effects] -> segment gain -> track env
 //  track: segment sources (+3 ms declick at cuts) -> env(fades x ducking)
 //         -> [HPF] -> [LPF] -> [hum notches] -> [noise gate] -> EQ(3 band)
 //         -> [compressor -> makeup] -> [stereo width] -> [delay] -> [reverb]
 //         -> volume(gain x normalize) -> mute -> master.input
 //  master: input(gain) -> [look-ahead peak limiter, AudioWorklet] -> output
-import { isAudible, trackSpan, trackEnvelope, sliceEnvelope, liveSegs, segLen, srcOf, srcDur, normGain } from './timing.js';
+import { isAudible, trackSpan, trackEnvelope, sliceEnvelope, liveSegs, segLen, srcOf, srcDur, normGain, segNormGain } from './timing.js';
 import { dbToGain } from '../core/util.js';
 
 const prepared = new WeakMap();
@@ -78,33 +79,34 @@ function impulse(ctx, decay) {
   return buf;
 }
 
-export function buildTrackChain(ctx, t, project, sources, dest, { workletReady = true } = {}) {
-  const nodes = [];
-  const mk = (n) => { nodes.push(n); return n; };
-  const chain = { id: t.id, nodes, sources: [] };
-  const env = (chain.env = mk(ctx.createGain()));
-  let last = env;
+/**
+ * Effect chain shared by tracks and segments. `fx` has the track-effect shape
+ * (hp, lp, hum, gate, eq, comp, width, delay, reverb). Starts after `from`;
+ * returns the node references (for live parameter changes) and the last node.
+ */
+function buildFx(ctx, fx, mk, from, workletReady) {
+  const r = {};
+  let last = from;
   const link = (n) => { last.connect(n); last = n; return n; };
-
-  if (t.hp?.enabled) { chain.hp = link(mk(ctx.createBiquadFilter())); chain.hp.type = 'highpass'; chain.hp.Q.value = 0.707; }
-  if (t.lp?.enabled) { chain.lp = link(mk(ctx.createBiquadFilter())); chain.lp.type = 'lowpass'; chain.lp.Q.value = 0.707; }
-  if (t.hum?.enabled) {
+  if (fx.hp?.enabled) { r.hp = link(mk(ctx.createBiquadFilter())); r.hp.type = 'highpass'; r.hp.Q.value = 0.707; }
+  if (fx.lp?.enabled) { r.lp = link(mk(ctx.createBiquadFilter())); r.lp.type = 'lowpass'; r.lp.Q.value = 0.707; }
+  if (fx.hum?.enabled) {
     for (let k = 1; k <= 4; k++) {
       const n = link(mk(ctx.createBiquadFilter()));
-      n.type = 'notch'; n.frequency.value = t.hum.freq * k; n.Q.value = 30;
+      n.type = 'notch'; n.frequency.value = fx.hum.freq * k; n.Q.value = 30;
     }
   }
-  if (t.gate?.enabled && workletReady) {
-    chain.gate = link(mk(new AudioWorkletNode(ctx, 'noise-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' })));
+  if (fx.gate?.enabled && workletReady) {
+    r.gate = link(mk(new AudioWorkletNode(ctx, 'noise-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' })));
   }
-  chain.low = link(mk(ctx.createBiquadFilter())); chain.low.type = 'lowshelf'; chain.low.frequency.value = 120;
-  chain.mid = link(mk(ctx.createBiquadFilter())); chain.mid.type = 'peaking'; chain.mid.frequency.value = 1000; chain.mid.Q.value = 0.9;
-  chain.high = link(mk(ctx.createBiquadFilter())); chain.high.type = 'highshelf'; chain.high.frequency.value = 6000;
-  if (t.comp.enabled) {
-    chain.comp = link(mk(ctx.createDynamicsCompressor()));
-    chain.makeup = link(mk(ctx.createGain()));
+  r.low = link(mk(ctx.createBiquadFilter())); r.low.type = 'lowshelf'; r.low.frequency.value = 120;
+  r.mid = link(mk(ctx.createBiquadFilter())); r.mid.type = 'peaking'; r.mid.frequency.value = 1000; r.mid.Q.value = 0.9;
+  r.high = link(mk(ctx.createBiquadFilter())); r.high.type = 'highshelf'; r.high.frequency.value = 6000;
+  if (fx.comp?.enabled) {
+    r.comp = link(mk(ctx.createDynamicsCompressor()));
+    r.makeup = link(mk(ctx.createGain()));
   }
-  if (t.width?.enabled) {
+  if (fx.width?.enabled) {
     const inG = link(mk(ctx.createGain()));
     inG.channelCount = 2; inG.channelCountMode = 'explicit';
     const sp = mk(ctx.createChannelSplitter(2)), mg = mk(ctx.createChannelMerger(2));
@@ -113,7 +115,7 @@ export function buildTrackChain(ctx, t, project, sources, dest, { workletReady =
     for (const [k, i, o] of [['LL', 0, 0], ['RL', 1, 0], ['LR', 0, 1], ['RR', 1, 1]]) {
       g[k] = mk(ctx.createGain()); sp.connect(g[k], i); g[k].connect(mg, 0, o);
     }
-    chain.width = g; last = mg;
+    r.width = g; last = mg;
   }
   const wetDry = (build) => {
     const input = last, out = mk(ctx.createGain());
@@ -124,56 +126,100 @@ export function buildTrackChain(ctx, t, project, sources, dest, { workletReady =
     last = out;
     return wet;
   };
-  if (t.delay?.enabled) {
-    chain.delayWet = wetDry((input, wet) => {
-      const d = (chain.delayNode = mk(ctx.createDelay(2)));
-      const fb = (chain.delayFb = mk(ctx.createGain()));
+  if (fx.delay?.enabled) {
+    r.delayWet = wetDry((input, wet) => {
+      const d = (r.delayNode = mk(ctx.createDelay(2)));
+      const fb = (r.delayFb = mk(ctx.createGain()));
       input.connect(d); d.connect(fb); fb.connect(d); d.connect(wet);
     });
   }
-  if (t.reverb?.enabled) {
-    chain.reverbWet = wetDry((input, wet) => {
-      const pre = mk(ctx.createDelay(1)); pre.delayTime.value = t.reverb.predelay;
-      const conv = mk(ctx.createConvolver()); conv.normalize = true; conv.buffer = impulse(ctx, t.reverb.decay);
+  if (fx.reverb?.enabled) {
+    r.reverbWet = wetDry((input, wet) => {
+      const pre = mk(ctx.createDelay(1)); pre.delayTime.value = fx.reverb.predelay;
+      const conv = mk(ctx.createConvolver()); conv.normalize = true; conv.buffer = impulse(ctx, fx.reverb.decay);
       input.connect(pre); pre.connect(conv); conv.connect(wet);
     });
   }
-  chain.volume = link(mk(ctx.createGain()));
-  chain.mute = link(mk(ctx.createGain()));
-  chain.mute.connect(dest);
+  return { r, last };
+}
+
+function applyFx(r, fx, set) {
+  const eqOn = fx.eq?.enabled;
+  set(r.low.gain, eqOn ? fx.eq.low : 0);
+  set(r.mid.gain, eqOn ? fx.eq.mid : 0);
+  set(r.high.gain, eqOn ? fx.eq.high : 0);
+  if (r.hp) set(r.hp.frequency, fx.hp.freq);
+  if (r.lp) set(r.lp.frequency, fx.lp.freq);
+  if (r.gate) {
+    const P = r.gate.parameters;
+    P.get('threshold').value = fx.gate.threshold; P.get('attack').value = fx.gate.attack;
+    P.get('hold').value = fx.gate.hold; P.get('release').value = fx.gate.release; P.get('range').value = fx.gate.range;
+  }
+  if (r.comp) {
+    r.comp.threshold.value = fx.comp.threshold;
+    r.comp.ratio.value = fx.comp.ratio;
+    r.comp.attack.value = fx.comp.attack;
+    r.comp.release.value = fx.comp.release;
+    r.comp.knee.value = 6;
+    set(r.makeup.gain, dbToGain(fx.comp.makeup));
+  }
+  if (r.width) {
+    const w = fx.width.amount, a = (1 + w) / 2, b = (1 - w) / 2;
+    set(r.width.LL.gain, a); set(r.width.RR.gain, a); set(r.width.RL.gain, b); set(r.width.LR.gain, b);
+  }
+  if (r.delayWet) { set(r.delayWet.gain, fx.delay.mix); set(r.delayNode.delayTime, fx.delay.time); set(r.delayFb.gain, Math.min(0.95, fx.delay.feedback)); }
+  if (r.reverbWet) set(r.reverbWet.gain, fx.reverb.mix);
+}
+
+export function buildTrackChain(ctx, t, project, sources, dest, { workletReady = true } = {}) {
+  const nodes = [];
+  const mk = (n) => { nodes.push(n); return n; };
+  const chain = { id: t.id, nodes, sources: [], segChains: new Map(), workletReady };
+  chain.env = mk(ctx.createGain());
+  const { r, last } = buildFx(ctx, t, mk, chain.env, workletReady);
+  chain.fx = r;
+  chain.volume = mk(ctx.createGain());
+  chain.mute = mk(ctx.createGain());
+  last.connect(chain.volume); chain.volume.connect(chain.mute); chain.mute.connect(dest);
   applyTrackParams(chain, t, project, sources, ctx, true);
   return chain;
+}
+
+/**
+ * Chain of one segment's own effects: input -> effects -> gain -> track env.
+ * Built lazily the first time the segment is scheduled.
+ */
+function segChain(ctx, ch, s, t, sources) {
+  let sc = ch.segChains.get(s.id);
+  if (sc) return sc;
+  const mk = (n) => { ch.nodes.push(n); return n; };
+  const input = mk(ctx.createGain());
+  const { r, last } = buildFx(ctx, s.fx, mk, input, ch.workletReady);
+  const gain = mk(ctx.createGain());
+  last.connect(gain); gain.connect(ch.env);
+  sc = { input, r, gain };
+  ch.segChains.set(s.id, sc);
+  applyFx(r, s.fx, (param, v) => { param.value = v; });
+  gain.gain.value = s.fx.gain * segNormGain(s, t, sources);
+  return sc;
+}
+
+/** Does the running graph lack a chain for a segment that now has effects? */
+export function needsRebuild(ch, t) {
+  return t.segments.some((s) => s.fx && !ch.segChains.has(s.id));
 }
 
 /** Real-time parameters (no rebuild needed). */
 export function applyTrackParams(ch, t, project, sources, ctx, immediate = false) {
   const now = ctx.currentTime;
   const set = (param, v) => (immediate ? (param.value = v) : param.setTargetAtTime(v, now, 0.012));
-  const eqOn = t.eq.enabled;
-  set(ch.low.gain, eqOn ? t.eq.low : 0);
-  set(ch.mid.gain, eqOn ? t.eq.mid : 0);
-  set(ch.high.gain, eqOn ? t.eq.high : 0);
-  if (ch.hp) set(ch.hp.frequency, t.hp.freq);
-  if (ch.lp) set(ch.lp.frequency, t.lp.freq);
-  if (ch.gate) {
-    const P = ch.gate.parameters;
-    P.get('threshold').value = t.gate.threshold; P.get('attack').value = t.gate.attack;
-    P.get('hold').value = t.gate.hold; P.get('release').value = t.gate.release; P.get('range').value = t.gate.range;
+  applyFx(ch.fx, t, set);
+  for (const [id, sc] of ch.segChains) {
+    const s = t.segments.find((g) => g.id === id);
+    if (!s?.fx) continue;
+    applyFx(sc.r, s.fx, set);
+    set(sc.gain.gain, s.fx.gain * segNormGain(s, t, sources));
   }
-  if (ch.comp) {
-    ch.comp.threshold.value = t.comp.threshold;
-    ch.comp.ratio.value = t.comp.ratio;
-    ch.comp.attack.value = t.comp.attack;
-    ch.comp.release.value = t.comp.release;
-    ch.comp.knee.value = 6;
-    set(ch.makeup.gain, dbToGain(t.comp.makeup));
-  }
-  if (ch.width) {
-    const w = t.width.amount, a = (1 + w) / 2, b = (1 - w) / 2;
-    set(ch.width.LL.gain, a); set(ch.width.RR.gain, a); set(ch.width.RL.gain, b); set(ch.width.LR.gain, b);
-  }
-  if (ch.delayWet) { set(ch.delayWet.gain, t.delay.mix); set(ch.delayNode.delayTime, t.delay.time); set(ch.delayFb.gain, Math.min(0.95, t.delay.feedback)); }
-  if (ch.reverbWet) set(ch.reverbWet.gain, t.reverb.mix);
   set(ch.volume.gain, t.gain * normGain(t, sources));
   set(ch.mute.gain, isAudible(t, project, sources) ? 1 : 0);
 }
@@ -200,7 +246,7 @@ export function scheduleTrack(ctx, ch, t, project, sources, duck, when, from) {
     node.loop = true; node.loopStart = s.trimStart * ts; node.loopEnd = s.trimEnd * ts;
     node.start(Math.max(when, at(span.start)), (s.trimStart + (into % span.len)) * ts);
     node.stop(at(span.end));
-    node.connect(ch.env);
+    node.connect(s.fx ? segChain(ctx, ch, s, t, sources).input : ch.env);
     out.push(node);
   } else {
     const dur = srcDur(src);
@@ -218,7 +264,7 @@ export function scheduleTrack(ctx, ch, t, project, sources, duck, when, from) {
       const t0 = at(s.start), t1 = at(end);
       if (s.trimStart > 0.001 && into < DECLICK) { g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(1, t0 + DECLICK); }
       if (s.trimEnd < dur - 0.001 || end < s.start + segLen(s)) { g.gain.setValueAtTime(1, Math.max(startAt, t1 - DECLICK)); g.gain.linearRampToValueAtTime(0, t1); }
-      node.connect(g); g.connect(ch.env);
+      node.connect(g); g.connect(s.fx ? segChain(ctx, ch, s, t, sources).input : ch.env);
       out.push(node); ch.nodes.push(g);
     }
   }

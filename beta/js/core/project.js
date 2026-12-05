@@ -21,6 +21,18 @@ export const COMP_PRESETS = {
 
 export const newSeg = (start, trimStart, trimEnd) => ({ id: uid(), start, trimStart, trimEnd });
 
+/**
+ * Effects of one segment (optional `seg.fx`). They run on that segment only,
+ * before the track's own effects. Same parameter shapes as the track effects.
+ */
+export function createSegFx() {
+  const t = createTrack('voice');
+  const fx = { gain: 1 };
+  for (const k of SEG_FX_KEYS) fx[k] = JSON.parse(JSON.stringify(t[k]));
+  return fx;
+}
+export const SEG_FX_KEYS = ['eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'width', 'delay', 'reverb', 'normalize'];
+
 export function createTrack(type, extra = {}) {
   return {
     id: uid(),
@@ -283,6 +295,7 @@ export class ProjectStore extends Emitter {
     if (!s || time - s.start < MIN_SEG || segEnd(s) - time < MIN_SEG) return null;
     const cut = s.trimStart + (time - s.start);
     const right = newSeg(time, cut, s.trimEnd);
+    if (s.fx) right.fx = clone(s.fx); // both halves keep the segment's effects
     this.update((p) => {
       const tr = p.tracks.find((x) => x.id === trackId);
       const seg = tr.segments.find((x) => x.id === s.id);
@@ -304,6 +317,7 @@ export class ProjectStore extends Emitter {
     const t = this.track(trackId), s = t?.segments.find((x) => x.id === segId);
     if (!s) return null;
     const copy = newSeg(segEnd(s), s.trimStart, s.trimEnd);
+    if (s.fx) copy.fx = clone(s.fx);
     this.update((p) => {
       const tr = p.tracks.find((x) => x.id === trackId);
       tr.segments.push(copy);
@@ -312,6 +326,18 @@ export class ProjectStore extends Emitter {
     this.select(trackId, copy.id);
     return copy.id;
   }
+  /** Copy one segment's effects to every other segment of the track. */
+  copySegFxToAll(trackId, segId) {
+    this.update((p) => {
+      const tr = p.tracks.find((x) => x.id === trackId);
+      const src = tr.segments.find((s) => s.id === segId);
+      for (const s of tr.segments) if (s !== src) { if (src.fx) s.fx = clone(src.fx); else delete s.fx; }
+    });
+  }
+  clearSegFx(trackId, segId) {
+    this.update((p) => { const s = p.tracks.find((x) => x.id === trackId).segments.find((g) => g.id === segId); delete s.fx; });
+  }
+
   /** Change speed and rescale segment trims (processed buffer time = raw / speed). */
   setSpeed(trackId, speed) {
     this.update((p) => {
