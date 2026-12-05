@@ -477,3 +477,4 @@ body[data-screen=editor] #toasts { bottom: calc(var(--tab-h) + 104px + var(--saf
 .tp-edit { min-height: 220px; padding: 10px 12px; line-height: 1.8; resize: vertical; font-size: 16px; }
 .rec-pill { color: #ff8fa3; }
 .timeline-tools .rec-tool { color: #ff8fa3; }
+.proc-locked { opacity: .45; pointer-events: none; }

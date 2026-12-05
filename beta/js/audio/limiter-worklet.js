@@ -156,3 +156,77 @@ class RecorderTap extends AudioWorkletProcessor {
   }
 }
 registerProcessor('recorder-tap', RecorderTap);
+
+// De-esser: a high-pass detector at `freq` follows the sibilance level; when
+// it exceeds `threshold` a high shelf at `freq` is turned down (ratio 4:1, at
+// most `range` dB). A 0 dB shelf is the identity, so with no reduction the
+// output equals the input exactly; the shelf has no band-split phase problems.
+class DeEsser extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'freq', defaultValue: 6500, minValue: 2000, maxValue: 12000, automationRate: 'k-rate' },
+      { name: 'threshold', defaultValue: -28, minValue: -60, maxValue: 0, automationRate: 'k-rate' },
+      { name: 'range', defaultValue: 10, minValue: 0, maxValue: 30, automationRate: 'k-rate' },
+    ];
+  }
+  constructor() {
+    super();
+    this.dz = [[0, 0, 0, 0], [0, 0, 0, 0]]; // detector states
+    this.sz = [[0, 0, 0, 0], [0, 0, 0, 0]]; // shelf states
+    this.f = 0; this.env = 0; this.gDb = 0; this.sh = null; this.shDb = 0;
+  }
+  det(f) {
+    const w = 2 * Math.PI * f / sampleRate, cs = Math.cos(w), al = Math.sin(w) / (2 * Math.SQRT1_2), a0 = 1 + al;
+    this.d = [(1 + cs) / 2 / a0, -(1 + cs) / a0, (1 + cs) / 2 / a0, -2 * cs / a0, (1 - al) / a0];
+    this.f = f; this.sh = null;
+  }
+  shelf(dB) { // RBJ high shelf, S = 1
+    const A = Math.pow(10, dB / 40), w = 2 * Math.PI * this.f / sampleRate, cs = Math.cos(w);
+    const al = Math.sin(w) / 2 * Math.SQRT2, sA = 2 * Math.sqrt(A) * al;
+    const a0 = (A + 1) - (A - 1) * cs + sA;
+    this.sh = [A * ((A + 1) + (A - 1) * cs + sA) / a0, -2 * A * ((A - 1) + (A + 1) * cs) / a0, A * ((A + 1) + (A - 1) * cs - sA) / a0,
+      2 * ((A - 1) - (A + 1) * cs) / a0, ((A + 1) - (A - 1) * cs - sA) / a0];
+    this.shDb = dB;
+  }
+  process(inputs, outputs, P) {
+    const input = inputs[0], output = outputs[0];
+    if (P.freq[0] !== this.f) this.det(P.freq[0]);
+    const thr = Math.pow(10, P.threshold[0] / 20), range = P.range[0];
+    const [b0, b1, b2, a1, a2] = this.d;
+    const detA = Math.exp(-1 / (0.0008 * sampleRate)), detR = Math.exp(-1 / (0.06 * sampleRate));
+    const gA = Math.exp(-1 / (0.002 * sampleRate)), gR = Math.exp(-1 / (0.05 * sampleRate));
+    const C = output.length, N = output[0].length;
+    for (let i0 = 0; i0 < N; i0 += 16) {
+      const i1 = Math.min(N, i0 + 16);
+      // detector: stereo-linked peak of the high band
+      for (let i = i0; i < i1; i++) {
+        let pk = 0;
+        for (let c = 0; c < C; c++) {
+          const x = input[c] || input[0]; if (!x) continue;
+          const z = this.dz[c] || (this.dz[c] = [0, 0, 0, 0]);
+          const y = b0 * x[i] + b1 * z[0] + b2 * z[1] - a1 * z[2] - a2 * z[3];
+          z[1] = z[0]; z[0] = x[i]; z[3] = z[2]; z[2] = y;
+          const v = y < 0 ? -y : y; if (v > pk) pk = v;
+        }
+        this.env = pk > this.env ? pk + (this.env - pk) * detA : pk + (this.env - pk) * detR;
+        const target = this.env > thr ? -Math.min(range, 20 * Math.log10(this.env / thr) * 0.75) : 0;
+        this.gDb = target < this.gDb ? target + (this.gDb - target) * gA : target + (this.gDb - target) * gR;
+      }
+      // shelf for this 16-sample block
+      const g = this.gDb > -0.01 ? 0 : this.gDb;
+      if (!this.sh || Math.abs(g - this.shDb) > 0.05 || (g === 0 && this.shDb !== 0)) this.shelf(g);
+      const [s0, s1, s2, t1, t2] = this.sh;
+      for (let c = 0; c < C; c++) {
+        const x = input[c] || input[0], o = output[c];
+        const z = this.sz[c] || (this.sz[c] = [0, 0, 0, 0]);
+        if (!x) { for (let i = i0; i < i1; i++) o[i] = 0; continue; }
+        for (let i = i0; i < i1; i++) {
+          const y = s0 * x[i] + s1 * z[0] + s2 * z[1] - t1 * z[2] - t2 * z[3];
+          z[1] = z[0]; z[0] = x[i]; z[3] = z[2]; z[2] = y; o[i] = y;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('de-esser', DeEsser);

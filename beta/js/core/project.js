@@ -3,7 +3,7 @@
 // store.sources (Map key -> {buffer, peaks, rms, meta}); a track references
 // its file by `sourceId` (processed variants use procKey(track)).
 import { Emitter, uid, clamp } from './util.js';
-import { procKey, srcOf, segLen, segEnd, liveSegs } from '../audio/timing.js';
+import { procKey, srcOf, segLen, segEnd, liveSegs, variants } from '../audio/timing.js';
 
 export const SCHEMA_VERSION = 3;
 export const MIN_SEG = 0.05;   // shortest allowed segment (s)
@@ -27,11 +27,11 @@ export const newSeg = (start, trimStart, trimEnd) => ({ id: uid(), start, trimSt
  */
 export function createSegFx() {
   const t = createTrack('voice');
-  const fx = { gain: 1 };
+  const fx = { gain: 1, proc: null }; // proc: the segment's own offline processing (null = as the track)
   for (const k of SEG_FX_KEYS) fx[k] = JSON.parse(JSON.stringify(t[k]));
   return fx;
 }
-export const SEG_FX_KEYS = ['eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'width', 'delay', 'reverb', 'normalize'];
+export const SEG_FX_KEYS = ['eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'deess', 'width', 'delay', 'reverb', 'normalize'];
 
 export function createTrack(type, extra = {}) {
   return {
@@ -56,11 +56,12 @@ export function createTrack(type, extra = {}) {
     lp: { enabled: false, freq: 12000 },
     hum: { enabled: false, freq: 50 },
     gate: { enabled: false, threshold: -45, attack: 0.005, hold: 0.08, release: 0.15, range: -40 },
+    deess: { enabled: false, freq: 6500, threshold: -28, range: 10 },
     width: { enabled: false, amount: 1.4 },
     delay: { enabled: false, time: 0.3, feedback: 0.3, mix: 0.25 },
     reverb: { enabled: false, decay: 1.8, predelay: 0.02, mix: 0.25 },
     normalize: { enabled: false, target: -1 },
-    process: { denoise: { enabled: false, strength: 0.6 }, speed: 1, pitch: 0 }, // offline DSP
+    process: { denoise: { enabled: false, strength: 0.6 }, breath: { enabled: false, reduce: 15 }, smooth: { enabled: false, strength: 0.5 }, speed: 1, pitch: 0 }, // offline DSP
     ...extra,
   };
 }
@@ -74,7 +75,8 @@ export function createProject(name = 'پروژه جدید') {
     created: now,
     updated: now,
     tracks: [createTrack('voice'), createTrack('music')],
-    master: { gain: 1, muted: false, limiter: { enabled: true, ceiling: -1, release: 0.1 } },
+    master: { gain: 1, muted: false, limiter: { enabled: true, ceiling: -1, release: 0.1 },
+      loudness: { enabled: false, target: -16, gain: 1, measured: null, key: '' } }, // LUFS target
     ducking: { enabled: false, amount: -12, threshold: -40, attack: 0.15, release: 0.6, hold: 0.3 },
     export: { format: 'mp3', bitrate: 192, sampleRate: 48000, channels: 2, fileName: '', telegramVoice: false },
     script: '', // teleprompter text shown while recording
@@ -84,13 +86,15 @@ export function createProject(name = 'پروژه جدید') {
 /** Fill in fields missing from older saved projects (v2: one region per track). */
 export function migrateProject(p) {
   const base = createProject(p.name);
-  const out = { ...base, ...p, master: { ...base.master, ...p.master, limiter: { ...base.master.limiter, ...(p.master?.limiter || {}) } },
+  const out = { ...base, ...p, master: { ...base.master, ...p.master, limiter: { ...base.master.limiter, ...(p.master?.limiter || {}) }, loudness: { ...base.master.loudness, ...(p.master?.loudness || {}) } },
     ducking: { ...base.ducking, ...p.ducking }, export: { ...base.export, ...p.export } };
   out.tracks = (p.tracks || []).map((t) => {
     const d = createTrack(t.type);
     const m = { ...d, ...t };
-    for (const k of ['loop', 'eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'width', 'delay', 'reverb', 'normalize']) m[k] = { ...d[k], ...(t[k] || {}) };
-    m.process = { ...d.process, ...(t.process || {}), denoise: { ...d.process.denoise, ...(t.process?.denoise || {}) } };
+    for (const k of ['loop', 'eq', 'comp', 'hp', 'lp', 'hum', 'gate', 'deess', 'width', 'delay', 'reverb', 'normalize']) m[k] = { ...d[k], ...(t[k] || {}) };
+    for (const s of m.segments || []) if (s.fx && !s.fx.deess) s.fx.deess = { ...d.deess };
+    m.process = { ...d.process, ...(t.process || {}) };
+    for (const k of ['denoise', 'breath', 'smooth']) m.process[k] = { ...d.process[k], ...(t.process?.[k] || {}) };
     if (t.fadeOn === undefined) { // older projects: fades were "on" when a duration was set
       m.fadeOn = (t.fadeIn || 0) > 0 || (t.fadeOut || 0) > 0;
       if (!m.fadeOn) { m.fadeIn = 1; m.fadeOut = 2; }
@@ -201,7 +205,7 @@ export class ProjectStore extends Emitter {
   /** Keys (raw + processed) still referenced by the project or its history. */
   usedKeys() {
     const used = new Set();
-    const scan = (p) => p.tracks.forEach((t) => { if (t.sourceId) { used.add(t.sourceId); used.add(procKey(t)); } });
+    const scan = (p) => p.tracks.forEach((t) => { if (t.sourceId) { used.add(t.sourceId); for (const v of variants(t)) used.add(procKey(v)); } });
     scan(this.project);
     for (const s of [...this.undoStack, ...this.redoStack]) scan(JSON.parse(s));
     return used;
@@ -215,7 +219,7 @@ export class ProjectStore extends Emitter {
    */
   _gcSources() {
     const cur = new Set(), hist = new Set();
-    const scan = (p, set) => p.tracks.forEach((t) => { if (t.sourceId) { set.add(t.sourceId); set.add(procKey(t)); } });
+    const scan = (p, set) => p.tracks.forEach((t) => { if (t.sourceId) { set.add(t.sourceId); for (const v of variants(t)) set.add(procKey(v)); } });
     scan(this.project, cur);
     for (const s of [...this.undoStack, ...this.redoStack]) scan(JSON.parse(s), hist);
     const now = Date.now(), spare = [];
@@ -246,7 +250,7 @@ export class ProjectStore extends Emitter {
       t.sourceId = sourceId;
       t.file = { ...src.meta };
       t.name = src.meta.name.replace(/\.[^.]+$/, '');
-      t.process = { denoise: { enabled: false, strength: t.process?.denoise?.strength ?? 0.6 }, speed: 1, pitch: 0 };
+      t.process = { denoise: { enabled: false, strength: t.process?.denoise?.strength ?? 0.6 }, breath: { enabled: false, reduce: t.process?.breath?.reduce ?? 15 }, smooth: { enabled: false, strength: t.process?.smooth?.strength ?? 0.5 }, speed: 1, pitch: 0 };
       t.segments = [newSeg(0, 0, dur)];
       t.fadeIn = clamp(t.fadeIn, 0, dur / 2);
       t.fadeOut = clamp(t.fadeOut, 0, dur / 2);

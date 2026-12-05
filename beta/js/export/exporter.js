@@ -7,6 +7,8 @@ import { encodeWav } from './wav.js';
 import { loadMp3Engine, encodeMp3 } from './mp3.js';
 import { encodeOpus } from './opus.js';
 import { encodeAacNative } from './aac.js';
+import { matchLoudness, loudnessFresh } from './loudness-match.js';
+import { integratedLoudness } from '../audio/loudness.js';
 import { encodeAacWeb, aacWebSupported } from './aac-web.js';
 import { openSink, openAacSink, isApp, saveResult, keepScreenOn } from '../platform.js';
 
@@ -85,6 +87,12 @@ export async function exportProject(store, rawSettings, onStage, job = { cancell
 
     // 3. render (same graph as preview)
     const snapshot = store.snapshot();
+    // LUFS target: (re)measure on the exact export settings when out of date
+    if (store.project.master.loudness.enabled && (!loudnessFresh(store.project) || s.channels === 1)) {
+      await matchLoudness(store, { sampleRate: s.sampleRate, channels: s.channels, isCancelled,
+        onProgress: (p) => onStage('prepare', 0.9 + 0.1 * p, 'اندازه‌گیری و تنظیم بلندی (LUFS)…') });
+      Object.assign(snapshot, store.snapshot());
+    }
     const { buffer, peak } = await renderMix(snapshot, store.sources, {
       sampleRate: s.sampleRate, channels: s.channels, isCancelled,
       onProgress: (p) => onStage('render', p),
@@ -108,6 +116,7 @@ export async function exportProject(store, rawSettings, onStage, job = { cancell
     Object.assign(result, {
       format: s.format, label: f.label, duration: buffer.duration, sampleRate: s.sampleRate,
       channels: s.channels, bitrate: f.bitrates ? s.bitrate : null, peak,
+      lufs: +integratedLoudness(buffer).toFixed(1),
       telegramVoice: s.format === 'opus' && s.channels === 1,
     });
     if (isApp) { try { saveResult(result); } catch (e) { result.saveError = e.message; } }

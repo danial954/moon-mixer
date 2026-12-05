@@ -43,6 +43,7 @@ export function mountResult(app, root) {
       h('div', {}, h('small', {}, 'حجم'), h('b', {}, fmtBytes(r.size))),
       h('div', {}, h('small', {}, 'مدت'), h('b', {}, fmtTime(r.duration))),
       h('div', {}, h('small', {}, 'فرمت'), h('b', {}, `${r.label} • ${r.channels === 1 ? 'Mono' : 'Stereo'}${r.bitrate ? ' • ' + r.bitrate + 'k' : ''}`)),
+      r.lufs != null && isFinite(r.lufs) ? h('div', {}, h('small', {}, 'بلندی (LUFS)'), h('b', { dir: 'ltr' }, r.lufs + ' LUFS')) : null,
       h('div', {}, h('small', {}, 'پیک خروجی'), h('b', { style: { color: peakDb > -0.1 ? 'var(--danger)' : 'inherit' } }, isFinite(peakDb) ? peakDb.toFixed(1) + ' dBFS' : '-∞')),
       h('div', {}, h('small', {}, 'محل ذخیره'), h('b', { style: { fontSize: '12px', overflowWrap: 'anywhere' } }, isApp ? (r.location || (r.saveError ? 'خطا' : '—')) : 'مرورگر'))));
     if (r.saveError) body.append(h('div', { class: 'errbox' }, 'ذخیره در Download ناموفق بود: ' + r.saveError));

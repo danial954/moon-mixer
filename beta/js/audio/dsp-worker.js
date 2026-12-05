@@ -2,9 +2,14 @@
 // copy of a source that preview AND export then play.
 //  1) noise reduction  — STFT spectral gating with a noise profile taken from
 //                        the quietest frames of the file
-//  2) speed / pitch    — WSOLA time-stretch (pitch preserved) + cubic resample
-// in:  {channels: Float32Array[], sr, denoise:{enabled,strength}, speed, pitch}
-// out: {type:'progress', p} … {type:'done', channels} | {type:'error', message}
+//  2) breath reduction — finds breaths between phrases and turns them down
+//  3) pitch smoothing  — YIN pitch track + TD-PSOLA: removes wobble / jitter
+//                        of the pitch, keeps the melody (not autotune)
+//  4) speed / pitch    — WSOLA time-stretch (pitch preserved) + cubic resample
+// Steps 1-3 keep the length, so segment positions stay valid.
+// in:  {channels: Float32Array[], sr, denoise:{enabled,strength},
+//       breath:{enabled,reduce}, smooth:{enabled,strength}, speed, pitch}
+// out: {type:'progress', p} … {type:'done', channels, info} | {type:'error', message}
 
 let progressBase = 0, progressSpan = 1;
 const report = (p) => postMessage({ type: 'progress', p: progressBase + progressSpan * Math.min(1, p) });
@@ -138,6 +143,158 @@ function wsola(chans, sr, r, onP) {
   });
 }
 
+const mono = (chans) => {
+  if (chans.length === 1) return chans[0];
+  const n = chans[0].length, m = new Float32Array(n);
+  for (const c of chans) for (let i = 0; i < n; i++) m[i] += c[i] / chans.length;
+  return m;
+};
+const pctl = (arr, q) => { const a = Float64Array.from(arr).sort(); return a[Math.min(a.length - 1, Math.max(0, Math.floor(q * (a.length - 1))))]; };
+
+// ------------------------------------------------------- breath reduction ----
+/**
+ * Breath = a quiet, noise-like (not voiced, not hissy "s") sound of 0.12-0.9 s
+ * that sits next to a pause. Returns regions [startSample, endSample].
+ */
+function findBreaths(x, sr, onP) {
+  const N = 1024, hop = Math.round(sr * 0.01), fft = makeFFT(N), L = x.length;
+  const nF = Math.max(0, Math.floor((L - N) / hop) + 1);
+  const db = new Float32Array(nF), flat = new Float32Array(nF), cent = new Float32Array(nF), zc = new Float32Array(nF);
+  const re = new Float64Array(N), im = new Float64Array(N), win = new Float64Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
+  const binHz = sr / N, lo = Math.ceil(150 / binHz), hi = Math.min(N / 2, Math.floor(10000 / binHz));
+  for (let f = 0; f < nF; f++) {
+    const o = f * hop; let e = 0, z = 0;
+    for (let i = 0; i < N; i++) { const v = x[o + i]; e += v * v; re[i] = v * win[i]; im[i] = 0; if (i && (v >= 0) !== (x[o + i - 1] >= 0)) z++; }
+    db[f] = 10 * Math.log10(e / N + 1e-12); zc[f] = z / N;
+    fft(re, im, false);
+    let lg = 0, ar = 0, ws = 0, ps = 0;
+    for (let k = lo; k <= hi; k++) { const pw = re[k] * re[k] + im[k] * im[k] + 1e-14; lg += Math.log(pw); ar += pw; ws += pw * k * binHz; ps += pw; }
+    const nb = hi - lo + 1;
+    flat[f] = Math.exp(lg / nb) / (ar / nb); cent[f] = ws / ps;
+    if ((f & 255) === 0) onP(f / nF * 0.9);
+  }
+  if (nF < 20) return [];
+  const loud = pctl(db, 0.95), floor = pctl(db, 0.1);
+  const quiet = (f) => db[f] < Math.min(floor + 10, loud - 40);
+  const cand = (f) => db[f] < loud - 14 && db[f] > floor + 5 && flat[f] > 0.05 && cent[f] > 500 && cent[f] < 4200;
+  const out = [];
+  for (let f = 0; f < nF;) {
+    if (!cand(f)) { f++; continue; }
+    let g = f, gap = 0;
+    while (g + 1 < nF && (cand(g + 1) || (gap < 2 && g + 2 < nF && cand(g + 2)))) { if (!cand(g + 1)) gap++; g++; }
+    const dur = (g - f + 1) * hop / sr;
+    const near = (a, b) => { for (let k = Math.max(0, a); k <= Math.min(nF - 1, b); k++) if (quiet(k)) return true; return false; };
+    const w = Math.round(0.12 * sr / hop);
+    if (dur >= 0.12 && dur <= 0.9 && (near(f - w, f - 1) || near(g + 1, g + w))) out.push([f * hop, Math.min(L, g * hop + N)]);
+    f = g + 1;
+  }
+  onP(1);
+  return out;
+}
+function applyBreaths(chans, regions, sr, reduceDb) {
+  const floor = Math.pow(10, -Math.abs(reduceDb) / 20), ramp = Math.round(0.02 * sr);
+  for (const [a, b] of regions) {
+    const n = b - a, r = Math.min(ramp, n >> 2);
+    for (let i = 0; i < n; i++) {
+      let w = 1; // 1 = fully reduced
+      if (i < r) w = 0.5 - 0.5 * Math.cos(Math.PI * i / r); else if (i >= n - r) w = 0.5 - 0.5 * Math.cos(Math.PI * (n - 1 - i) / r);
+      const g = 1 - w * (1 - floor);
+      for (const c of chans) c[a + i] *= g;
+    }
+  }
+}
+
+// -------------------------------------------------------- pitch smoothing ----
+/** YIN pitch track: period in samples per hop (0 = unvoiced). */
+function yinTrack(x, sr, hop, onP) {
+  const W = Math.round(sr * 0.03), tMin = Math.floor(sr / 500), tMax = Math.ceil(sr / 70);
+  const nF = Math.max(0, Math.floor((x.length - W - tMax) / hop) + 1);
+  const per = new Float32Array(nF), d = new Float64Array(tMax + 2);
+  let e0 = 0; for (let i = 0; i < x.length; i++) e0 += x[i] * x[i];
+  const gate = (e0 / Math.max(1, x.length)) * 0.02 * W; // ignore very quiet frames
+  for (let f = 0; f < nF; f++) {
+    const o = f * hop;
+    let en = 0; for (let i = 0; i < W; i++) en += x[o + i] * x[o + i];
+    if (en < gate) { per[f] = 0; continue; }
+    let run = 0, best = 0;
+    for (let t = 1; t <= tMax; t++) {
+      let s = 0; for (let i = 0; i < W; i++) { const v = x[o + i] - x[o + i + t]; s += v * v; }
+      run += s; d[t] = run > 0 ? s * t / run : 1;
+    }
+    for (let t = tMin; t <= tMax; t++) {
+      if (d[t] < 0.15) { while (t + 1 <= tMax && d[t + 1] < d[t]) t++; best = t; break; }
+    }
+    if (best) { // parabolic refinement
+      const a = d[best - 1], b = d[best], c = d[best + 1] ?? b, den = a - 2 * b + c;
+      per[f] = best + (den ? 0.5 * (a - c) / den : 0);
+    }
+    if ((f & 127) === 0) onP(f / nF);
+  }
+  return per;
+}
+/**
+ * Gentle smoothing: in each voiced run, the pitch (in cents) is pulled toward
+ * its own moving average (~150 ms). strength 0..1. TD-PSOLA keeps length and
+ * formants; unvoiced parts pass through unchanged.
+ */
+function smoothPitch(chans, sr, strength, onP) {
+  const x = mono(chans), L = x.length;
+  // pitch is tracked on a ~8 kHz copy (low-passed by a double box filter)
+  const D = Math.max(1, Math.floor(sr / 8000)), dsr = sr / D;
+  const xd = new Float32Array(Math.floor(L / D));
+  { let acc = 0; const tmp = new Float32Array(L);
+    for (let i = 0; i < L; i++) { acc += x[i] - (i >= D ? x[i - D] : 0); tmp[i] = acc / D; }
+    acc = 0; for (let i = 0; i < L; i++) { acc += tmp[i] - (i >= D ? tmp[i - D] : 0); if (i % D === D - 1) xd[(i / D) | 0] = acc / D; } }
+  const dhop = Math.max(1, Math.round(dsr * 0.005)), hop = dhop * D;
+  const per = yinTrack(xd, dsr, dhop, (p) => onP(p * 0.6)).map((v) => v * D);
+  const nF = per.length;
+  // octave-jump cleanup: a single-frame jump > 600 cents is treated as unvoiced
+  for (let f = 1; f + 1 < nF; f++) if (per[f] && per[f - 1] && per[f + 1] && Math.abs(1200 * Math.log2(per[f] / per[f - 1])) > 600 && Math.abs(1200 * Math.log2(per[f] / per[f + 1])) > 600) per[f] = 0;
+  const ratio = new Float32Array(nF).fill(1); // pitch scale per frame (>1 = higher)
+  const half = Math.round(0.075 * sr / hop);
+  for (let f = 0; f < nF;) {
+    if (!per[f]) { f++; continue; }
+    let g = f; while (g + 1 < nF && per[g + 1]) g++;
+    if (g - f >= 6) {
+      const c = []; for (let k = f; k <= g; k++) c.push(-1200 * Math.log2(per[k]));
+      for (let k = f; k <= g; k++) {
+        let s = 0, n = 0; for (let j = Math.max(f, k - half); j <= Math.min(g, k + half); j++) { s += c[j - f]; n++; }
+        const target = c[k - f] + (s / n - c[k - f]) * strength;
+        let dc = target - c[k - f]; dc = Math.max(-150, Math.min(150, dc));
+        // fade the correction in/out at the run edges (no clicks at voicing changes)
+        const edge = Math.min(k - f, g - k, 8) / 8;
+        ratio[k] = Math.pow(2, dc * edge / 1200);
+      }
+    }
+    f = g + 1;
+  }
+  const off = Math.round(0.015 * dsr) * D; // YIN frame f analyses [f*hop, f*hop + 30 ms]
+  const at = (i) => { const f = Math.min(nF - 1, Math.max(0, Math.round((i - off) / hop))); return nF ? f : -1; };
+  const perAt = (i) => { const f = at(i); return f >= 0 && per[f] ? per[f] : 0; };
+  // analysis marks: one period apart in voiced parts, 10 ms elsewhere
+  const marks = [];
+  for (let i = 0; i < L;) { marks.push(i); const p = perAt(i); i += Math.max(16, Math.round(p || sr * 0.01)); }
+  const out = chans.map(() => new Float32Array(L)), wsum = new Float32Array(L);
+  let k = 0;
+  for (let ts = 0; ts < L;) {
+    while (k + 1 < marks.length && Math.abs(marks[k + 1] - ts) <= Math.abs(marks[k] - ts)) k++;
+    const a = marks[k], p = perAt(a), T = Math.max(16, Math.round(p || sr * 0.01));
+    const r = p ? ratio[at(a)] : 1;
+    for (let i = -T; i < T; i++) {
+      const src = a + i, dst = ts + i;
+      if (src < 0 || src >= L || dst < 0 || dst >= L) continue;
+      const w = 0.5 + 0.5 * Math.cos(Math.PI * i / T);
+      for (let c = 0; c < chans.length; c++) out[c][dst] += chans[c][src] * w;
+      wsum[dst] += w;
+    }
+    ts += Math.max(8, Math.round(T / r));
+    if ((ts & 0xffff) < T) onP(0.6 + 0.4 * ts / L);
+  }
+  for (let c = 0; c < out.length; c++) { const o = out[c]; for (let i = 0; i < L; i++) o[i] = wsum[i] > 1e-3 ? o[i] / wsum[i] : chans[c][i]; }
+  return out;
+}
+
 /** Cubic (Catmull-Rom) resample: reads input at step `p` (p > 1 = higher pitch). */
 function resample(x, p) {
   const n = Math.floor(x.length / p), out = new Float32Array(n), L = x.length;
@@ -152,22 +309,37 @@ function resample(x, p) {
 
 onmessage = (e) => {
   try {
-    const { channels, sr, denoise: dn, speed = 1, pitch = 0 } = e.data;
+    const { channels, sr, denoise: dn, breath: br, smooth: sm, speed = 1, pitch = 0 } = e.data;
     let chans = channels;
-    const steps = (dn?.enabled ? 1 : 0) + (speed !== 1 || pitch !== 0 ? 1 : 0);
+    const info = {};
+    const doSp = speed !== 1 || pitch !== 0;
+    const steps = (dn?.enabled ? 1 : 0) + (br?.enabled ? 1 : 0) + (sm?.enabled ? 1 : 0) + (doSp ? 1 : 0);
     let step = 0;
+    const stage = () => { progressBase = step / steps; progressSpan = 1 / steps; };
     if (dn?.enabled) {
       chans = chans.map((ch, i) => { progressBase = (i / chans.length) / steps; progressSpan = 1 / chans.length / steps; return denoise(ch, dn.strength, report); });
       step++;
     }
-    if (speed !== 1 || pitch !== 0) {
+    if (br?.enabled) {
+      stage();
+      const regions = findBreaths(mono(chans), sr, report);
+      applyBreaths(chans, regions, sr, br.reduce ?? 15);
+      info.breaths = regions.length;
+      step++;
+    }
+    if (sm?.enabled && sm.strength > 0) {
+      stage();
+      chans = smoothPitch(chans, sr, Math.min(1, sm.strength), report);
+      step++;
+    }
+    if (doSp) {
       const p = Math.pow(2, pitch / 12);
       const r = p / speed;
       progressBase = step / steps; progressSpan = 0.9 / steps;
       if (Math.abs(r - 1) > 1e-4) chans = wsola(chans, sr, r, report);
       if (Math.abs(p - 1) > 1e-4) chans = chans.map((c) => resample(c, p));
     }
-    postMessage({ type: 'done', channels: chans }, chans.map((c) => c.buffer));
+    postMessage({ type: 'done', channels: chans, info }, chans.map((c) => c.buffer));
   } catch (err) {
     postMessage({ type: 'error', message: String(err && err.message || err) });
   }

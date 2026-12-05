@@ -8,7 +8,7 @@
 //         -> [compressor -> makeup] -> [stereo width] -> [delay] -> [reverb]
 //         -> volume(gain x normalize) -> mute -> master.input
 //  master: input(gain) -> [look-ahead peak limiter, AudioWorklet] -> output
-import { isAudible, trackSpan, trackEnvelope, sliceEnvelope, liveSegs, segLen, srcOf, srcDur, normGain, segNormGain } from './timing.js';
+import { isAudible, trackSpan, trackEnvelope, sliceEnvelope, liveSegs, segLen, srcOf, srcDur, normGain, segNormGain, segView } from './timing.js';
 import { dbToGain } from '../core/util.js';
 
 const prepared = new WeakMap();
@@ -24,12 +24,15 @@ export function prepareContext(ctx) {
 }
 
 export const LIMITER_LOOKAHEAD = 0.005; // s
+
+/** Master gain including the measured loudness (LUFS) correction. */
+export const masterGain = (m) => m.gain * (m.loudness?.enabled ? (m.loudness.gain || 1) : 1);
 const DECLICK = 0.003;
 
 export function buildMaster(ctx, project, { report = false, workletReady = true } = {}) {
   const input = ctx.createGain();
   const m = project.master;
-  input.gain.value = m.muted ? 0 : m.gain;
+  input.gain.value = m.muted ? 0 : masterGain(m);
   let output = input, limiter = null, latency = 0;
   if (m.limiter.enabled && workletReady) {
     const ch = Math.min(2, ctx.destination.channelCount || 2);
@@ -49,7 +52,7 @@ export function buildMaster(ctx, project, { report = false, workletReady = true 
 
 export function updateMaster(master, project, ctx) {
   const m = project.master;
-  master.input.gain.setTargetAtTime(m.muted ? 0 : m.gain, ctx.currentTime, 0.015);
+  master.input.gain.setTargetAtTime(m.muted ? 0 : masterGain(m), ctx.currentTime, 0.015);
   if (master.limiter) {
     master.limiter.parameters.get('ceiling').setValueAtTime(m.limiter.ceiling, ctx.currentTime);
     master.limiter.parameters.get('release').setValueAtTime(m.limiter.release, ctx.currentTime);
@@ -98,6 +101,9 @@ function buildFx(ctx, fx, mk, from, workletReady) {
   }
   if (fx.gate?.enabled && workletReady) {
     r.gate = link(mk(new AudioWorkletNode(ctx, 'noise-gate', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' })));
+  }
+  if (fx.deess?.enabled && workletReady) {
+    r.deess = link(mk(new AudioWorkletNode(ctx, 'de-esser', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' })));
   }
   r.low = link(mk(ctx.createBiquadFilter())); r.low.type = 'lowshelf'; r.low.frequency.value = 120;
   r.mid = link(mk(ctx.createBiquadFilter())); r.mid.type = 'peaking'; r.mid.frequency.value = 1000; r.mid.Q.value = 0.9;
@@ -154,6 +160,10 @@ function applyFx(r, fx, set) {
     const P = r.gate.parameters;
     P.get('threshold').value = fx.gate.threshold; P.get('attack').value = fx.gate.attack;
     P.get('hold').value = fx.gate.hold; P.get('release').value = fx.gate.release; P.get('range').value = fx.gate.range;
+  }
+  if (r.deess) {
+    const P = r.deess.parameters;
+    P.get('freq').value = fx.deess.freq; P.get('threshold').value = fx.deess.threshold; P.get('range').value = fx.deess.range;
   }
   if (r.comp) {
     r.comp.threshold.value = fx.comp.threshold;
@@ -235,14 +245,19 @@ export function scheduleTrack(ctx, ch, t, project, sources, duck, when, from) {
   if (from >= span.end || span.len <= 0) return [];
   const at = (tl) => when + (tl - from); // timeline -> context time
   const out = [];
-  // preview of a not-yet-processed track: raw buffer at `ts` x speed (see srcOf)
-  const ts = src.timeScale || 1;
-  const mk = () => { const n = ctx.createBufferSource(); n.buffer = src.buffer; if (ts !== 1) n.playbackRate.value = ts; return n; };
+  // preview of a not-yet-processed track: raw buffer at `ts` x speed (see srcOf).
+  // A segment with its own processing plays its own copy (same length).
+  let ts = 1;
+  const mk = (s) => {
+    const sv = (s && srcOf(segView(t, s), sources)) || src;
+    ts = sv.timeScale || 1;
+    const n = ctx.createBufferSource(); n.buffer = sv.buffer; if (ts !== 1) n.playbackRate.value = ts; return n;
+  };
 
   if (span.loop) {
     const s = span.seg;
     const into = Math.max(0, from - span.start);
-    const node = mk();
+    const node = mk(s);
     node.loop = true; node.loopStart = s.trimStart * ts; node.loopEnd = s.trimEnd * ts;
     node.start(Math.max(when, at(span.start)), (s.trimStart + (into % span.len)) * ts);
     node.stop(at(span.end));
@@ -256,7 +271,7 @@ export function scheduleTrack(ctx, ch, t, project, sources, duck, when, from) {
       if (from >= end) continue;
       const into = Math.max(0, from - s.start);
       const startAt = Math.max(when, at(s.start));
-      const node = mk();
+      const node = mk(s);
       // offset / duration are in buffer seconds
       node.start(startAt, (s.trimStart + into) * ts, (end - s.start - into) * ts);
       // 3 ms declick where the segment was cut out of the file

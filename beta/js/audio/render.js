@@ -1,6 +1,6 @@
 // Offline render of the project with the SAME graph code as the Player.
 import { AppError } from '../core/util.js';
-import { hasAudio, isAudible, projectDuration, duckCurve, srcOf } from './timing.js';
+import { hasAudio, isAudible, projectDuration, duckCurve, srcOf, variants } from './timing.js';
 import { buildMaster, buildTrackChain, scheduleTrack, prepareContext, LIMITER_LOOKAHEAD } from './graph.js';
 
 /**
@@ -23,7 +23,7 @@ export async function renderMix(project, sources, { sampleRate = 48000, channels
   const duck = project.ducking.enabled ? duckCurve(project, sources, Math.max(duration, 1)) : null;
   for (const t of project.tracks) {
     if (!hasAudio(t, sources) || !isAudible(t, project, sources)) continue;
-    if (srcOf(t, sources)?.preview) throw new AppError(`پردازش ترک «${t.name}» هنوز تمام نشده است؛ کمی صبر کنید و دوباره خروجی بگیرید.`, 'pending');
+    if (variants(t).some((v) => srcOf(v, sources)?.preview)) throw new AppError(`پردازش ترک «${t.name}» هنوز تمام نشده است؛ کمی صبر کنید و دوباره خروجی بگیرید.`, 'pending');
     const ch = buildTrackChain(ctx, t, project, sources, master.input, { workletReady });
     scheduleTrack(ctx, ch, t, project, sources, duck, 0, 0);
   }

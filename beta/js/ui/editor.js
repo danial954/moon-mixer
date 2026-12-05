@@ -2,8 +2,10 @@
 import { h, icon, clear, iconBtn, control, toggle, toggleRow, segmented, stepper, toast, openSheet } from './dom.js';
 import { Timeline } from './timeline.js';
 import { fmtTime, fmtDb, gainToDb, clamp } from '../core/util.js';
-import { trackSpan, segLen, segEnd, liveSegs, canLoop, normGain, segNormGain, srcDur, hasAudio, processedReady } from '../audio/timing.js';
+import { trackSpan, segLen, segEnd, liveSegs, canLoop, normGain, segNormGain, srcDur, hasAudio, processedReady, segView as viewOfSeg } from '../audio/timing.js';
 import { COMP_PRESETS, MIN_SEG, MAX_TRACKS, createSegFx } from '../core/project.js';
+import { LOUDNESS_PRESETS } from '../audio/loudness.js';
+import { matchLoudness, loudnessFresh } from '../export/loudness-match.js';
 const DEFAULT_SEG_FX = Object.freeze(createSegFx());
 
 const COL = { voice: '#5B8CFF', music: '#A77AFF' };
@@ -394,6 +396,10 @@ export function mountEditor(app, root) {
         bindSlider({ label: 'سطح هدف', min: -24, max: 0, step: 0.5, format: (x) => x.toFixed(1) + ' dBFS', color: '#5BE3A4' }, () => T().normalize.target, (p, x) => { Tin(p).normalize.target = x; }), normInfo), '#5BE3A4', 'param'),
       fx('hp', 'wave', 'فیلتر حذف بم (High-pass)', 'حذف صدای باد، لرزش و بم اضافی', h('div', {},
         bindSlider({ label: 'فرکانس قطع', min: 20, max: 500, step: 5, format: hz }, () => T().hp.freq, (p, x) => { Tin(p).hp.freq = x; })), '#49E7F5'),
+      fx('deess', 'wave', 'دی‌اسر (نرم کردن «س» و «ش»)', 'فقط بخش زیر صدا را وقتی تیز می‌شود کم می‌کند؛ بقیه صدا دست نمی‌خورد', h('div', { class: 'grid2' },
+        bindSlider({ label: 'فرکانس', min: 3000, max: 10000, step: 100, format: hz, color: '#EC76D9' }, () => T().deess.freq, (p, x) => { Tin(p).deess.freq = x; }),
+        bindSlider({ label: 'آستانه', min: -50, max: -5, step: 1, format: db1, color: '#EC76D9' }, () => T().deess.threshold, (p, x) => { Tin(p).deess.threshold = x; }),
+        bindSlider({ label: 'حداکثر کاهش', min: 2, max: 24, step: 1, format: db1, color: '#EC76D9' }, () => T().deess.range, (p, x) => { Tin(p).deess.range = x; })), '#EC76D9'),
       fx('lp', 'wave', 'فیلتر حذف زیر (Low-pass)', 'نرم کردن هیس و صدای تیز', h('div', {},
         bindSlider({ label: 'فرکانس قطع', min: 2000, max: 20000, step: 100, format: hz }, () => T().lp.freq, (p, x) => { Tin(p).lp.freq = x; })), '#49E7F5'),
       fx('hum', 'limiter', 'حذف هوم برق', 'فیلتر ناچ روی فرکانس برق و ۳ هارمونیک', (() => {
@@ -408,33 +414,67 @@ export function mountEditor(app, root) {
         bindSlider({ label: 'Hold', min: 0, max: 1, step: 0.01, format: ms }, () => T().gate.hold, (p, x) => { Tin(p).gate.hold = x; }),
         bindSlider({ label: 'Release', min: 0.02, max: 1.5, step: 0.01, format: ms }, () => T().gate.release, (p, x) => { Tin(p).gate.release = x; })), '#A77AFF'));
 
-    if (!segMode) {
-      // ---- offline processing (track only for now)
-      const pr = t.process;
+    // ---- offline processing: whole track, or the selected segment's own copy
+    {
+      const procTimer = { t: 0 };
+      const commitProc = (fn) => { clearTimeout(procTimer.t); procTimer.t = setTimeout(() => store.update(fn), 0); };
+      const segNow = () => sel().segments.find((g) => g.id === g0?.id);
+      // P(): settings shown; Pin(p): the object to change inside an update
+      const P = () => (segMode ? { ...sel().process, ...(segNow()?.fx?.proc || {}) } : sel().process);
+      const Pin = (p) => {
+        if (!segMode) return selIn(p).process;
+        const x = segIn(p); // creates fx if missing
+        if (!x.proc) x.proc = JSON.parse(JSON.stringify({ denoise: selIn(p).process.denoise, breath: selIn(p).process.breath, smooth: selIn(p).process.smooth, pitch: selIn(p).process.pitch }));
+        return x.proc;
+      };
+      const own = () => !!segNow()?.fx?.proc;
       const procState = h('div', { class: 'muted small', style: { margin: '6px 2px 0' } });
       refreshers.push(() => {
         const pend = store.processor?.pending(sel());
-        procState.textContent = pend != null ? `در حال پردازش… ${Math.round(pend * 100)}% — تا آن موقع نسخه پردازش‌نشده پخش می‌شود`
-          : processedReady(sel(), store.sources) ? 'آماده ✓ (پیش‌نمایش و خروجی از نسخه پردازش‌شده استفاده می‌کنند)' : 'در انتظار پردازش…';
+        const src = store.source(segMode ? viewOfSeg(sel(), segNow()) : sel());
+        const nb = src && !src.preview && src.meta?.info?.breaths;
+        procState.textContent = (pend != null ? `در حال پردازش… ${Math.round(pend * 100)}% — تا آن موقع نسخه پردازش‌نشده پخش می‌شود`
+          : processedReady(sel(), store.sources) ? 'آماده ✓ (پیش‌نمایش و خروجی از نسخه پردازش‌شده استفاده می‌کنند)' : 'در انتظار پردازش…') +
+          (P().breath.enabled && nb != null && pend == null ? (nb ? ` • ${nb} نفس پیدا و آرام شد` : ' • نفس واضحی پیدا نشد') : '');
       });
-      const procTimer = { t: 0 };
-      const commitProc = (fn) => { clearTimeout(procTimer.t); procTimer.t = setTimeout(() => store.update(fn), 0); };
-      const dnCard = fxCard('duck', 'کاهش نویز (طیفی)', 'پروفایل نویز از ساکت‌ترین بخش‌های فایل گرفته و از کل صدا کم می‌شود', pr.denoise.enabled,
-        (on) => commitProc((p) => { selIn(p).process.denoise.enabled = on; }), h('div', {},
-          control({ label: 'شدت', min: 0.1, max: 1, step: 0.05, value: pr.denoise.strength, format: pct, color: '#5BE3A4',
-            onCommit: (x) => commitProc((p) => { selIn(p).process.denoise.strength = x; }) })), '#5BE3A4');
-      refreshers.push(() => dnCard.setOn(sel().process.denoise.enabled));
-      const speedC = control({ label: 'سرعت (بدون تغییر زیر و بمی)', min: 0.5, max: 2, step: 0.05, value: pr.speed, format: (x) => x.toFixed(2) + '×', color: '#49E7F5',
-        onCommit: (x) => store.setSpeed(t.id, Math.round(x * 100) / 100) });
-      const pitchC = control({ label: 'زیر و بمی (نیم‌پرده)', min: -12, max: 12, step: 1, value: pr.pitch, format: (x) => (x > 0 ? '+' : '') + x + ' st', color: '#A77AFF',
-        onCommit: (x) => commitProc((p) => { selIn(p).process.pitch = Math.round(x); }) });
-      refreshers.push(() => { speedC.slider.set(sel().process.speed); pitchC.slider.set(sel().process.pitch); });
-      box.append(section('wave', 'پردازش آفلاین'),
-        dnCard,
-        fxCard('sliders', 'سرعت و زیر و بمی', 'WSOLA (حفظ زیر و بمی) + نمونه‌برداری مجدد', undefined, null, h('div', {}, speedC, pitchC,
-          h('div', { class: 'row', style: { marginTop: '6px' } },
-            h('button', { class: 'btn small', onClick: () => { store.setSpeed(t.id, 1); commitProc((p) => { selIn(p).process.pitch = 0; }); } }, icon('refresh'), 'بازنشانی'))), '#49E7F5'),
-        procState);
+      const procCard = (key, iconName, label, sub, body, color) => {
+        const c = fxCard(iconName, label, sub, P()[key].enabled, (on) => commitProc((p) => { Pin(p)[key].enabled = on; }), body, color);
+        refreshers.push(() => c.setOn(P()[key].enabled));
+        return c;
+      };
+      const ctl = (key, field, o) => {
+        const c = control({ ...o, value: P()[key][field], onCommit: (x) => commitProc((p) => { Pin(p)[key][field] = x; }) });
+        refreshers.push(() => c.slider.set(P()[key][field]));
+        return c;
+      };
+      const dnCard = procCard('denoise', 'duck', 'کاهش نویز (طیفی)', 'پروفایل نویز از ساکت‌ترین بخش‌های فایل گرفته و از کل صدا کم می‌شود',
+        ctl('denoise', 'strength', { label: 'شدت', min: 0.1, max: 1, step: 0.05, format: pct, color: '#5BE3A4' }), '#5BE3A4');
+      const brCard = procCard('breath', 'wave', 'کاهش صدای نفس', 'نفس‌های بین جمله‌ها پیدا و آرام می‌شوند (حذف کامل نه، تا طبیعی بماند)',
+        ctl('breath', 'reduce', { label: 'میزان کاهش', min: 6, max: 40, step: 1, format: (x) => '-' + Math.round(x) + ' dB', color: '#49E7F5' }), '#49E7F5');
+      const smCard = procCard('smooth', 'sliders', 'نرم کردن زیر و بمی', 'لرزش و ناصافی زیر و بمی صدا را کم می‌کند؛ ملودی و حالت دکلمه می‌ماند (اتوتیون نیست)',
+        ctl('smooth', 'strength', { label: 'شدت', min: 0.1, max: 1, step: 0.05, format: pct, color: '#A77AFF' }), '#A77AFF');
+      const pitchC = control({ label: 'زیر و بمی (نیم‌پرده)', min: -12, max: 12, step: 1, value: P().pitch, format: (x) => (x > 0 ? '+' : '') + x + ' st', color: '#A77AFF',
+        onCommit: (x) => commitProc((p) => { Pin(p).pitch = Math.round(x); }) });
+      refreshers.push(() => pitchC.slider.set(P().pitch));
+      box.append(section('wave', 'پردازش آفلاین'));
+      if (segMode) {
+        const ownRow = toggleRow({ label: 'پردازش جداگانه برای این بخش', sub: 'خاموش: همان تنظیمات کل ترک. سرعت فقط برای کل ترک است.', iconName: 'scissors', checked: own(),
+          onChange: (on) => store.update((p) => { const x = segIn(p); x.proc = on ? JSON.parse(JSON.stringify({ denoise: selIn(p).process.denoise, breath: selIn(p).process.breath, smooth: selIn(p).process.smooth, pitch: selIn(p).process.pitch })) : null; }) });
+        const body = h('div', {}, dnCard, brCard, smCard, fxCard('sliders', 'زیر و بمی', 'فقط برای این بخش', undefined, null, pitchC, '#A77AFF'));
+        const paintOwn = () => { ownRow.toggle.set(own()); body.classList.toggle('proc-locked', !own()); body.inert = !own(); };
+        refreshers.push(paintOwn); paintOwn();
+        box.append(h('div', { class: 'card' }, ownRow), body, procState);
+      } else {
+        const t = sel(), pr = t.process;
+        const speedC = control({ label: 'سرعت (بدون تغییر زیر و بمی)', min: 0.5, max: 2, step: 0.05, value: pr.speed, format: (x) => x.toFixed(2) + '×', color: '#49E7F5',
+          onCommit: (x) => store.setSpeed(t.id, Math.round(x * 100) / 100) });
+        refreshers.push(() => speedC.slider.set(sel().process.speed));
+        box.append(dnCard, brCard, smCard,
+          fxCard('sliders', 'سرعت و زیر و بمی', 'WSOLA (حفظ زیر و بمی) + نمونه‌برداری مجدد', undefined, null, h('div', {}, speedC, pitchC,
+            h('div', { class: 'row', style: { marginTop: '6px' } },
+              h('button', { class: 'btn small', onClick: () => { store.setSpeed(t.id, 1); commitProc((p) => { selIn(p).process.pitch = 0; }); } }, icon('refresh'), 'بازنشانی'))), '#49E7F5'),
+          procState);
+      }
     }
     return box;
   }
@@ -442,12 +482,44 @@ export function mountEditor(app, root) {
   function masterPanel() {
     const m = store.project.master;
     const box = h('div', {});
+    // ---- LUFS loudness target
+    const lo = m.loudness;
+    const ltr = (x) => '\u2066' + x + '\u2069'; // keep '-16 LUFS' left-to-right inside Persian text
+    const loState = h('div', { class: 'muted small', style: { margin: '6px 2px' } });
+    const loBtn = h('button', { class: 'btn small' }, icon('volume'), 'اندازه‌گیری و تنظیم');
+    const loPresets = segmented(LOUDNESS_PRESETS.map((x) => ({ value: x.value, label: x.label })), lo.target, (v) => { store.update((p) => { p.master.loudness.target = v; }, 'param'); loSlider.slider.set(v); });
+    const loSlider = bindSlider({ label: 'هدف بلندی', min: -30, max: -9, step: 0.5, format: (x) => x.toFixed(1) + ' LUFS', color: '#5BE3A4' },
+      () => store.project.master.loudness.target, (p, x) => { p.master.loudness.target = x; });
+    const paintLo = () => {
+      const L = store.project.master.loudness;
+      loPresets.set(L.target);
+      if (!L.enabled) { loState.textContent = 'خاموش — بلندی خروجی همان چیزی است که میکس کرده‌اید.'; return; }
+      if (L.measured == null) loState.textContent = 'هنوز اندازه‌گیری نشده — هنگام خروجی خودکار انجام می‌شود، یا «اندازه‌گیری» را بزنید.';
+      else loState.textContent = `بلندی اندازه‌گیری‌شده: ${ltr(L.measured + ' LUFS')} • تنظیم مستر: ${ltr(fmtDb(gainToDb(L.gain)))}` +
+        (loudnessFresh(store.project) ? ' ✓' : ' • بعد از تغییرات قدیمی شده؛ هنگام خروجی دوباره اندازه‌گیری می‌شود');
+    };
+    refreshers.push(paintLo);
+    loBtn.onclick = async () => {
+      loBtn.disabled = true;
+      try {
+        player.pause();
+        await store.processor?.ensureAll();
+        await matchLoudness(store, { onProgress: (p) => { loBtn.textContent = `در حال اندازه‌گیری… ${Math.round(p * 100)}%`; } });
+        toast(`بلندی روی ${ltr(store.project.master.loudness.measured + ' LUFS')} تنظیم شد.`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+      loBtn.disabled = false; loBtn.replaceChildren(icon('volume'), 'اندازه‌گیری و تنظیم'); paintLo();
+    };
+    const loCard = fxCard('volume', 'بلندی استاندارد (LUFS)', 'بلندی شنیداری کل میکس به هدف می‌رسد؛ در پیش‌نمایش و خروجی یکسان', lo.enabled,
+      (on) => store.update((p) => { p.master.loudness.enabled = on; }, 'param'), h('div', {},
+        loPresets, loSlider, h('div', { class: 'row wrap' }, loBtn), loState,
+        h('p', { class: 'muted small', style: { margin: '2px' } }, 'اندازه‌گیری طبق استاندارد EBU R128 / ITU-R BS.1770. لیمیتر روشن بماند تا پیک‌ها از سقف خروجی بالاتر نروند (سقف بر اساس نمونه است، نه True Peak).')), '#5BE3A4');
+    refreshers.push(() => loCard.setOn(store.project.master.loudness.enabled));
     const mute = toggleRow({ label: 'قطع خروجی (Master Mute)', iconName: 'volume', checked: m.muted, onChange: (on) => store.update((p) => { p.master.muted = on; }, 'param') });
     refreshers.push(() => mute.toggle.set(store.project.master.muted));
     box.append(h('div', { class: 'card' },
       bindSlider({ label: 'بلندی مستر', iconName: 'master', color: '#49E7F5', min: 0, max: 2, step: 0.01, format: (x) => `${pct(x)}  (${fmtDb(gainToDb(x))})` },
         () => store.project.master.gain, (p, x) => { p.master.gain = x; }),
-      mute));
+      mute), h('div', { class: 'footer-space' }), loCard);
     const lim = fxCard('limiter', 'لیمیتر (محافظ کلیپ)', 'Look-ahead 5ms • بدون افزایش خودکار بلندی', m.limiter.enabled,
       (on) => store.update((p) => { p.master.limiter.enabled = on; }), h('div', {},
         bindSlider({ label: 'سقف خروجی (Ceiling)', min: -12, max: 0, step: 0.1, format: db1, color: '#EC76D9' }, () => store.project.master.limiter.ceiling, (p, x) => { p.master.limiter.ceiling = x; }),

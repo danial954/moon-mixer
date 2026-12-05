@@ -1,7 +1,7 @@
 // Runs offline DSP jobs (dsp-worker.js) and caches processed buffers in
 // store.sources under procKey(track). Preview + export both use them.
 import { Emitter, debounce, AppError } from '../core/util.js';
-import { procKey } from './timing.js';
+import { procKey, variants } from './timing.js';
 import { analyse } from './decode.js';
 
 export class Processor extends Emitter {
@@ -17,16 +17,24 @@ export class Processor extends Emitter {
     store.on('project', sync);
   }
 
+  // A track has one processed copy, plus one per segment with its own
+  // processing (see segView); `t` below may be a track or such a view.
   needs(t) {
     const k = procKey(t);
     return !!(k && k !== t.sourceId && this.store.sources.has(t.sourceId) && !this.store.sources.has(k));
   }
-  pending(t) { const k = procKey(t); return k && this.progress.has(k) ? this.progress.get(k) : null; }
-  failed(t) { const k = procKey(t); return !!k && this.errors.has(k) && !this.store.sources.has(k); }
-  /** Retry a failed job (user pressed "try again"). */
-  retry(t) { const k = procKey(t); if (k) this.errors.delete(k); return this.ensure(t); }
+  /** Progress 0..1 of the track's unfinished copies, or null if none is running. */
+  pending(t) {
+    const ps = variants(t).map(procKey).filter((k) => k && this.progress.has(k)).map((k) => this.progress.get(k));
+    return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : null;
+  }
+  failed(t) { return variants(t).some((v) => { const k = procKey(v); return !!k && this.errors.has(k) && !this.store.sources.has(k); }); }
+  /** Retry failed jobs (user pressed "try again"). */
+  retry(t) { return Promise.all(variants(t).map((v) => { const k = procKey(v); if (k) this.errors.delete(k); return this.ensure(v); })); }
 
-  sync() { for (const t of this.store.tracks) if (this.needs(t) && !this.errors.has(procKey(t))) this.ensure(t).catch(() => {}); }
+  sync() {
+    for (const t of this.store.tracks) for (const v of variants(t)) if (this.needs(v) && !this.errors.has(procKey(v))) this.ensure(v).catch(() => {});
+  }
 
   /** Make sure the processed buffer for track `t` exists. */
   ensure(t) {
@@ -54,7 +62,7 @@ export class Processor extends Emitter {
           const out = new AudioBuffer({ length: len, numberOfChannels: m.channels.length, sampleRate: buf.sampleRate });
           m.channels.forEach((d, c) => out.copyToChannel(d, c));
           const { peaks, rms } = await analyse(out);
-          resolve({ buffer: out, peaks, peakRate: raw.peakRate, rms, rmsRate: raw.rmsRate, meta: { ...raw.meta, duration: out.duration, processed: params } });
+          resolve({ buffer: out, peaks, peakRate: raw.peakRate, rms, rmsRate: raw.rmsRate, meta: { ...raw.meta, duration: out.duration, processed: params, info: m.info || {} } });
         } catch (err) { reject(err); }
       };
       w.onerror = (e) => { w.terminate(); reject(new AppError('پردازش صدا ناموفق بود: ' + e.message, 'dsp')); };
@@ -78,7 +86,11 @@ export class Processor extends Emitter {
 
   /** Wait for all tracks' processing (export calls this). */
   async ensureAll(onProgress) {
-    const tracks = this.store.tracks.filter((t) => procKey(t) && procKey(t) !== t.sourceId && this.store.sources.has(t.sourceId));
+    const seen = new Set(), tracks = [];
+    for (const v of this.store.tracks.flatMap(variants)) {
+      const k = procKey(v);
+      if (k && k !== v.sourceId && !seen.has(k) && this.store.sources.has(v.sourceId)) { seen.add(k); tracks.push(v); }
+    }
     if (!tracks.length) return;
     const off = this.on('progress', () => {
       let s = 0; for (const t of tracks) s += this.store.sources.has(procKey(t)) ? 1 : (this.progress.get(procKey(t)) || 0);

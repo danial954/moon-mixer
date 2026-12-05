@@ -17,8 +17,30 @@ export function procKey(t) {
   if (!p) return t.sourceId;
   const dn = p.denoise?.enabled ? +p.denoise.strength.toFixed(2) : 0;
   const sp = +(p.speed || 1).toFixed(3), pi = +(p.pitch || 0).toFixed(2);
-  if (!dn && sp === 1 && pi === 0) return t.sourceId;
-  return `${t.sourceId}#${dn}_${sp}_${pi}`;
+  const br = p.breath?.enabled ? +(+p.breath.reduce).toFixed(1) : 0;
+  const sm = p.smooth?.enabled ? +(+p.smooth.strength).toFixed(2) : 0;
+  if (!dn && sp === 1 && pi === 0 && !br && !sm) return t.sourceId;
+  return `${t.sourceId}#${dn}_${sp}_${pi}` + (br || sm ? `_b${br}_s${sm}` : '');
+}
+/** Offline-processing fields a segment may override (speed stays per track). */
+export const SEG_PROC_KEYS = ['denoise', 'breath', 'smooth', 'pitch'];
+/**
+ * The track as one segment hears it: a segment with its own offline
+ * processing (fx.proc) plays a processed copy made with those settings.
+ * These copies keep the track's length, so segment positions stay valid.
+ */
+export function segView(t, s) {
+  const pr = s && s.fx && s.fx.proc;
+  if (!pr) return t;
+  const process = { ...t.process };
+  for (const k of SEG_PROC_KEYS) if (pr[k] !== undefined) process[k] = pr[k];
+  return { ...t, process };
+}
+/** The track plus one view per segment with its own processing. */
+export function variants(t) {
+  const out = [t];
+  for (const s of t.segments || []) if (s.fx?.proc) out.push(segView(t, s));
+  return out;
 }
 /**
  * Buffer a track plays. While its processed version (speed / pitch / noise
@@ -44,8 +66,7 @@ export function srcOf(t, sources) {
 export const srcDur = (src) => src.buffer.duration / (src.timeScale || 1);
 /** Is the processed version of this track ready (or not needed)? */
 export function processedReady(t, sources) {
-  const k = procKey(t);
-  return !k || k === t.sourceId || (!!sources && sources.has(k));
+  return variants(t).every((v) => { const k = procKey(v); return !k || k === v.sourceId || (!!sources && sources.has(k)); });
 }
 
 export function liveSegs(t) {
