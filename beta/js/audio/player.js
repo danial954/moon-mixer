@@ -65,6 +65,15 @@ export class Player extends Emitter {
     return this.ctx;
   }
 
+  /** Before recording: make sure the context is fresh now, so play() won't swap it mid-take. */
+  readyContext() {
+    const ctx = this.ensureContext(this._needFresh());
+    this._stale = false; this._lastStop = 0;
+    return ctx;
+  }
+  /** Context time at which timeline position `timeline` is heard (valid while playing). */
+  anchor() { return { ctxTime: this._t0, timeline: this._p0 }; }
+
   _dropContext() {
     this._teardown();
     const c = this.ctx;

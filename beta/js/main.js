@@ -3,7 +3,9 @@ import { ProjectStore, createProject, migrateProject } from './core/project.js';
 import { uid, debounce, fmtBytes, AppError } from './core/util.js';
 import { Player } from './audio/player.js';
 import { Processor } from './audio/processor.js';
-import { decodeFile, checkFile } from './audio/decode.js';
+import { decodeFile, checkFile, analyse, PEAK_RATE, RMS_RATE } from './audio/decode.js';
+import { bufferToWavFile } from './audio/recorder.js';
+import { openStudio } from './ui/studio.js';
 import { projectDuration } from './audio/timing.js';
 import * as db from './storage/db.js';
 import { isApp } from './platform.js';
@@ -85,6 +87,7 @@ class App {
 
   onBack() {
     if (closeTopSheet()) return true;
+    if (this.studioClose) return this.studioClose();
     if (this.screen !== 'home') { this.show(BACK[this.screen] || 'home'); return true; }
     return false;
   }
@@ -132,6 +135,33 @@ class App {
       console.error(e);
       toast(e instanceof AppError ? e.message : 'خطا در وارد کردن فایل: ' + e.message, 'err', 5000);
     } finally { b.close(); }
+  }
+
+  /** Recording studio (teleprompter + microphone). */
+  openStudio() { this.player.pause(); openStudio(this); }
+
+  /**
+   * Add a recorded take: stored as a WAV with the project, placed on an empty
+   * voice track (or a new one) at the timeline position where it was sung.
+   * One undo step.
+   */
+  async addTake(buffer, start) {
+    const n = this.store.tracks.filter((t) => t.file?.recorded).length + 1;
+    const file = bufferToWavFile(buffer, `take-${n}.wav`);
+    const { peaks, rms } = await analyse(buffer);
+    const src = { buffer, peaks, peakRate: PEAK_RATE, rms, rmsRate: RMS_RATE,
+      meta: { name: file.name, size: file.size, mime: 'audio/wav', format: 'WAV', duration: buffer.duration, sampleRate: buffer.sampleRate, channels: 1, recorded: true } };
+    let t = this.store.tracks.find((x) => x.type === 'voice' && !x.sourceId);
+    this.store.begin();
+    if (!t) t = this.store.addTrack('voice');
+    if (!t) { this.store.commit(); throw new AppError('حداکثر ۸ ترک مجاز است؛ یک ترک را حذف کنید.', 'tracks'); }
+    const sid = uid();
+    this.store.attachSource(t.id, sid, src);
+    this.store.update((p) => { const tr = p.tracks.find((x) => x.id === t.id); tr.name = 'ضبط ' + n; tr.segments[0].start = start; });
+    this.store.commit();
+    try { await db.putBlob(sid, file); } catch (e) { toast('ذخیره ضبط در حافظه برنامه ممکن نشد.', 'err'); }
+    await this.save();
+    return this.store.track(t.id);
   }
 
   async removeTrackAudio(id) {

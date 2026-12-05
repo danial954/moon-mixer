@@ -43,7 +43,8 @@ export function mountHome(app, root) {
     h('div', { class: 'footer-space' }),
     tracksBox,
     h('div', { class: 'row center', style: { marginTop: '14px' } },
-      h('button', { class: 'btn pill', onClick: () => addFiles() }, icon('plus'), 'افزودن فایل')),
+      h('button', { class: 'btn pill', onClick: () => addFiles() }, icon('plus'), 'افزودن فایل'),
+      h('button', { class: 'btn pill rec-pill', onClick: () => app.openStudio() }, icon('mic'), 'ضبط صدا')),
   ].filter(Boolean)); // native append() would print null as text;
 
   // quick settings

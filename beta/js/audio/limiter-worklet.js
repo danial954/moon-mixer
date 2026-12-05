@@ -118,3 +118,41 @@ class NoiseGate extends AudioWorkletProcessor {
   }
 }
 registerProcessor('noise-gate', NoiseGate);
+
+// Recorder tap: forwards the microphone signal to the main thread in blocks,
+// each stamped with the AudioContext frame of its first sample, so a take can
+// be placed on the timeline with the same clock that drives playback.
+class RecorderTap extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.on = false; this.buf = null; this.n = 0; this.start = 0; this.size = 8192;
+    this.port.onmessage = (e) => {
+      if (e.data === 'start') { this.on = true; this.n = 0; this.buf = null; }
+      else if (e.data === 'stop') { this.flush(); this.on = false; this.port.postMessage({ done: true }); }
+    };
+  }
+  flush() {
+    if (this.buf && this.n) {
+      const out = this.buf.slice(0, this.n);
+      this.port.postMessage({ frame: this.start, data: out }, [out.buffer]);
+    }
+    this.buf = null; this.n = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!this.on || !ch) return true;
+    let i = 0;
+    while (i < ch.length) {
+      if (!this.buf) { this.buf = new Float32Array(this.size); this.n = 0; this.start = currentFrame + i; }
+      const k = Math.min(ch.length - i, this.size - this.n);
+      // mono: average all input channels
+      if (inputs[0].length > 1) {
+        for (let j = 0; j < k; j++) { let s = 0; for (const c of inputs[0]) s += c[i + j]; this.buf[this.n + j] = s / inputs[0].length; }
+      } else this.buf.set(ch.subarray(i, i + k), this.n);
+      this.n += k; i += k;
+      if (this.n === this.size) this.flush();
+    }
+    return true;
+  }
+}
+registerProcessor('recorder-tap', RecorderTap);

@@ -45,6 +45,7 @@ export function mountEditor(app, root) {
     snapB,
     linkB,
     h('div', { style: { flex: 1 } }),
+    iconBtn('mic', () => app.openStudio(), { title: 'ضبط صدا', cls: 'rec-tool' }),
     iconBtn('scissors', () => splitHere(), { title: 'برش در نشانگر (Split)' }),
     iconBtn('copy', () => dupSeg(), { title: 'کپی بخش' }),
     iconBtn('trash', () => delSeg(), { title: 'حذف بخش' }),

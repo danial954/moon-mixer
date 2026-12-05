@@ -77,6 +77,7 @@ export function createProject(name = 'پروژه جدید') {
     master: { gain: 1, muted: false, limiter: { enabled: true, ceiling: -1, release: 0.1 } },
     ducking: { enabled: false, amount: -12, threshold: -40, attack: 0.15, release: 0.6, hold: 0.3 },
     export: { format: 'mp3', bitrate: 192, sampleRate: 48000, channels: 2, fileName: '', telegramVoice: false },
+    script: '', // teleprompter text shown while recording
   };
 }
 

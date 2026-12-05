@@ -4,6 +4,6 @@
 export const CHANNEL = {
   beta: true,
   name: 'Moon Audio Mixer Beta',
-  version: '1.3.0-beta.2',
+  version: '1.3.0-beta.3',
   db: 'moonmixer-beta', // stable uses 'audiomixerpro'
 };
